@@ -1,0 +1,790 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Database, RefreshCw } from 'lucide-react'
+import {
+  DEFAULT_SETTINGS,
+  type Category,
+  type Entry,
+  type EntryCreateInput,
+  type EntryKind,
+  type EntrySummary,
+  type GalleryState,
+  type LibraryQuery,
+  type Platform,
+  type Settings,
+  type Tag
+} from '../../shared/models'
+import { formatCompletePrompt } from '../../shared/prompt-format'
+import { gateway } from './api'
+import { ConfirmDialog, SettingsDialog } from './components/Dialogs'
+import { CreateEntryDialog } from './components/CreateEntryDialog'
+import { EditorForm } from './components/EditorForm'
+import { EntryList } from './components/EntryList'
+import { GalleryView } from './components/GalleryView'
+import { MediaStage } from './components/MediaStage'
+import { ToastRegion, type ToastItem } from './components/ToastRegion'
+import { TopBar } from './components/TopBar'
+import type { SaveStatus, WorkspaceView } from './ui-types'
+
+type SettingsTab = 'general' | 'categories' | 'platforms' | 'backup'
+type GalleryDensity = GalleryState['density']
+
+interface CreateRequest {
+  mode: 'new' | 'import'
+  paths: string[]
+  initialTitle: string
+  initialKind: EntryKind
+}
+
+function mediaNameFromPath(path: string): string {
+  const fileName = path.split(/[\\/]/).pop() ?? ''
+  return fileName.replace(/\.[^.]+$/, '')
+}
+
+function mediaKindFromPath(path: string, fallback: EntryKind): EntryKind {
+  return /\.(mp4|webm)$/i.test(path) ? 'video' : /\.(jpe?g|png|webp|gif|avif)$/i.test(path) ? 'image' : fallback
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error && error.message ? error.message : '操作未完成，请重试'
+}
+
+function entryToSummary(entry: Entry): EntrySummary {
+  return {
+    id: entry.id,
+    title: entry.title,
+    kind: entry.kind,
+    positivePrompt: entry.positivePrompt,
+    category: entry.category,
+    tags: entry.tags,
+    favorite: entry.favorite,
+    cover: entry.media.find((media) => media.id === entry.coverMediaId) ?? entry.media[0] ?? null,
+    mediaCount: entry.media.length,
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt
+  }
+}
+
+export default function App(): React.JSX.Element {
+  const [entries, setEntries] = useState<EntrySummary[]>([])
+  const [totalEntries, setTotalEntries] = useState(0)
+  const [page, setPage] = useState(1)
+  const [categories, setCategories] = useState<Category[]>([])
+  const [tags, setTags] = useState<Tag[]>([])
+  const [platforms, setPlatforms] = useState<Platform[]>([])
+  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS)
+  const [view, setView] = useState<WorkspaceView>('gallery')
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [draftEntry, setDraftEntry] = useState<Entry | null>(null)
+  const [activeMediaId, setActiveMediaId] = useState<string | null>(null)
+  const [query, setQuery] = useState('')
+  const [categoryId, setCategoryId] = useState<string | null>(null)
+  const [activeTagId, setActiveTagId] = useState<string | null>(null)
+  const [kindFilter, setKindFilter] = useState<EntryKind | 'all'>('all')
+  const [favoriteOnly, setFavoriteOnly] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [initializationError, setInitializationError] = useState<string | null>(null)
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle')
+  const [mediaBusy, setMediaBusy] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null)
+  const [createRequest, setCreateRequest] = useState<CreateRequest | null>(null)
+  const [toasts, setToasts] = useState<ToastItem[]>([])
+  const [editSequence, setEditSequence] = useState(0)
+
+  const draftRef = useRef<Entry | null>(null)
+  const editSequenceRef = useRef(0)
+  const galleryScrollRef = useRef(0)
+  const toastIdRef = useRef(0)
+  const queryRequestRef = useRef(0)
+  const selectionRequestRef = useRef(0)
+  const initializedRef = useRef(false)
+  const dirtyRef = useRef(false)
+
+  const pushToast = useCallback((type: ToastItem['type'], message: string): void => {
+    const id = ++toastIdRef.current
+    setToasts((current) => [...current, { id, type, message }].slice(-4))
+    window.setTimeout(() => setToasts((current) => current.filter((toast) => toast.id !== id)), 3600)
+  }, [])
+
+  const refreshTags = useCallback(async (): Promise<void> => {
+    const nextTags = await gateway.listTags()
+    setTags(nextTags)
+    setActiveTagId((current) => current && nextTags.some((tag) => tag.id === current) ? current : null)
+  }, [])
+
+  const selectEntry = useCallback(async (id: string): Promise<void> => {
+    if (draftRef.current?.id === id) return
+    if (dirtyRef.current && draftRef.current) {
+      setSaveStatus('saving')
+      try {
+        const saved = await gateway.updateEntry(draftRef.current)
+        setEntries((current) => current.map((item) => item.id === saved.id ? entryToSummary(saved) : item))
+        dirtyRef.current = false
+      } catch (error) {
+        setSaveStatus('error')
+        pushToast('error', describeError(error))
+        return
+      }
+    }
+    const request = ++selectionRequestRef.current
+    setSelectedId(id)
+    setDraftEntry(null)
+    draftRef.current = null
+    setSaveStatus('idle')
+    try {
+      const entry = await gateway.getEntry(id)
+      if (request !== selectionRequestRef.current || !entry) return
+      setDraftEntry(entry)
+      draftRef.current = entry
+      setActiveMediaId(entry.coverMediaId ?? entry.media[0]?.id ?? null)
+    } catch (error) {
+      if (request === selectionRequestRef.current) pushToast('error', describeError(error))
+    }
+  }, [pushToast])
+
+  const initialize = useCallback(async (): Promise<void> => {
+    setLoading(true)
+    setInitializationError(null)
+    try {
+      const data = await gateway.initialize()
+      setEntries(data.page.items)
+      setTotalEntries(data.page.total)
+      setPage(data.page.page)
+      setCategories(data.categories)
+      setTags(data.tags)
+      setPlatforms(data.platforms)
+      setSettings(data.settings)
+      initializedRef.current = true
+      setSelectedId(null)
+      setDraftEntry(null)
+      draftRef.current = null
+      setActiveMediaId(null)
+    } catch (error) {
+      setInitializationError(describeError(error))
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void initialize()
+  }, [initialize])
+
+  useEffect(() => {
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: light)')
+    const applyTheme = (): void => {
+      const effective = settings.theme === 'system' ? (mediaQuery.matches ? 'light' : 'dark') : settings.theme
+      document.documentElement.dataset.theme = effective
+      document.documentElement.style.colorScheme = effective
+    }
+    applyTheme()
+    mediaQuery.addEventListener('change', applyTheme)
+    return () => mediaQuery.removeEventListener('change', applyTheme)
+  }, [settings.theme])
+
+  const libraryQuery = useMemo<LibraryQuery>(() => ({
+    search: query.trim() || undefined,
+    categoryId: categoryId && categoryId !== '__uncategorized__' ? categoryId : undefined,
+    uncategorized: categoryId === '__uncategorized__' || undefined,
+    tagIds: activeTagId ? [activeTagId] : undefined,
+    kind: kindFilter === 'all' ? undefined : kindFilter,
+    favorite: favoriteOnly || undefined,
+    page: 1,
+    pageSize: 200,
+    sort: 'updated-desc'
+  }), [activeTagId, categoryId, favoriteOnly, kindFilter, query])
+
+  useEffect(() => {
+    if (!initializedRef.current) return
+    const request = ++queryRequestRef.current
+    const timer = window.setTimeout(async () => {
+      setLoading(true)
+      try {
+        const result = await gateway.listEntries(libraryQuery)
+        if (request !== queryRequestRef.current) return
+        setEntries(result.items)
+        setTotalEntries(result.total)
+        setPage(result.page)
+      } catch (error) {
+        if (request === queryRequestRef.current) pushToast('error', describeError(error))
+      } finally {
+        if (request === queryRequestRef.current) setLoading(false)
+      }
+    }, 180)
+    return () => window.clearTimeout(timer)
+  }, [libraryQuery, pushToast])
+
+  const loadMore = async (): Promise<void> => {
+    if (loadingMore || entries.length >= totalEntries) return
+    setLoadingMore(true)
+    try {
+      const nextPage = page + 1
+      const result = await gateway.listEntries({ ...libraryQuery, page: nextPage })
+      setEntries((current) => [...current, ...result.items.filter((item) => !current.some((existing) => existing.id === item.id))])
+      setPage(result.page)
+      setTotalEntries(result.total)
+    } catch (error) {
+      pushToast('error', describeError(error))
+    } finally {
+      setLoadingMore(false)
+    }
+  }
+
+  const persistDraft = useCallback(async (entry: Entry, sequence: number): Promise<void> => {
+    setSaveStatus('saving')
+    try {
+      const saved = await gateway.updateEntry(entry)
+      setEntries((current) => {
+        const summary = entryToSummary(saved)
+        const exists = current.some((item) => item.id === saved.id)
+        return (exists ? current.map((item) => item.id === saved.id ? summary : item) : [summary, ...current])
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      })
+      void refreshTags().catch(() => undefined)
+      if (draftRef.current?.id === saved.id && editSequenceRef.current === sequence) {
+        draftRef.current = saved
+        setDraftEntry(saved)
+        setSaveStatus('saved')
+        dirtyRef.current = false
+      } else if (draftRef.current?.id === saved.id) {
+        setSaveStatus('dirty')
+        dirtyRef.current = true
+      }
+    } catch (error) {
+      if (draftRef.current?.id === entry.id && editSequenceRef.current === sequence) setSaveStatus('error')
+      dirtyRef.current = true
+      pushToast('error', describeError(error))
+    }
+  }, [pushToast, refreshTags])
+
+  useEffect(() => {
+    if (saveStatus !== 'dirty' || !draftRef.current) return
+    const entry = draftRef.current
+    const sequence = editSequence
+    const timer = window.setTimeout(() => void persistDraft(entry, sequence), 600)
+    return () => window.clearTimeout(timer)
+  }, [editSequence, persistDraft, saveStatus])
+
+  const createEntry = useCallback(async (input: EntryCreateInput = {}): Promise<Entry | null> => {
+    try {
+      const created = await gateway.createEntry({
+        kind: input.kind ?? settings.defaultKind,
+        title: input.title ?? '',
+        ...input
+      })
+      setEntries((current) => [entryToSummary(created), ...current])
+      setTotalEntries((current) => current + 1)
+      setSelectedId(null)
+      setDraftEntry(null)
+      draftRef.current = null
+      setActiveMediaId(null)
+      setSaveStatus('idle')
+      dirtyRef.current = false
+      galleryScrollRef.current = 0
+      setView('gallery')
+      void refreshTags().catch(() => undefined)
+      window.setTimeout(() => document.querySelector<HTMLElement>('.gallery-view')?.scrollTo({ top: 0 }), 0)
+      return created
+    } catch (error) {
+      pushToast('error', describeError(error))
+      return null
+    }
+  }, [pushToast, refreshTags, settings.defaultKind])
+
+  const openCreateDialog = useCallback((): void => {
+    setCreateRequest({
+      mode: 'new',
+      paths: [],
+      initialTitle: '',
+      initialKind: settings.defaultKind
+    })
+  }, [settings.defaultKind])
+
+  const openImportDialog = useCallback(async (): Promise<void> => {
+    try {
+      const paths = await gateway.chooseMediaPaths()
+      if (paths.length === 0) return
+      setCreateRequest({
+        mode: 'import',
+        paths,
+        initialTitle: mediaNameFromPath(paths[0] ?? ''),
+        initialKind: mediaKindFromPath(paths[0] ?? '', settings.defaultKind)
+      })
+    } catch (error) {
+      pushToast('error', describeError(error))
+    }
+  }, [pushToast, settings.defaultKind])
+
+  const createCategory = async (name: string): Promise<Category> => {
+    const existing = categories.find((category) => category.name.toLocaleLowerCase() === name.toLocaleLowerCase())
+    if (existing) return existing
+    try {
+      const colors = ['#5c9dff', '#5fc6a9', '#efb657', '#f07e75', '#ad8bf4', '#82b4c8']
+      const created = await gateway.createCategory(name, colors[categories.length % colors.length])
+      setCategories((current) => [...current, created].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')))
+      return created
+    } catch (error) {
+      pushToast('error', describeError(error))
+      throw error
+    }
+  }
+
+  useEffect(() => {
+    const handleShortcut = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && query) {
+        setQuery('')
+        return
+      }
+      if (!(event.ctrlKey || event.metaKey)) return
+      if (event.key.toLocaleLowerCase() === 'k') {
+        event.preventDefault()
+        document.querySelector<HTMLInputElement>('[data-search-input]')?.focus()
+      } else if (event.key.toLocaleLowerCase() === 'n') {
+        event.preventDefault()
+        openCreateDialog()
+      } else if (event.key.toLocaleLowerCase() === 's' && draftRef.current) {
+        event.preventDefault()
+        void persistDraft(draftRef.current, editSequenceRef.current)
+      }
+    }
+    window.addEventListener('keydown', handleShortcut)
+    return () => window.removeEventListener('keydown', handleShortcut)
+  }, [openCreateDialog, persistDraft, query])
+
+  const hasFilters = Boolean(query || categoryId || activeTagId || kindFilter !== 'all' || favoriteOnly)
+
+  const clearFilters = (): void => {
+    setQuery('')
+    setCategoryId(null)
+    setActiveTagId(null)
+    setKindFilter('all')
+    setFavoriteOnly(false)
+  }
+
+  const patchDraft = (patch: Partial<Entry>): void => {
+    const current = draftRef.current
+    if (!current) return
+    const next = { ...current, ...patch, updatedAt: new Date().toISOString() }
+    const sequence = editSequenceRef.current + 1
+    editSequenceRef.current = sequence
+    draftRef.current = next
+    setDraftEntry(next)
+    setEntries((items) => items.map((item) => item.id === next.id ? entryToSummary(next) : item))
+    setSaveStatus('dirty')
+    dirtyRef.current = true
+    setEditSequence(sequence)
+  }
+
+  const toggleFavorite = async (entry: EntrySummary | Entry): Promise<void> => {
+    if (entry.id === draftRef.current?.id) {
+      patchDraft({ favorite: !entry.favorite })
+      return
+    }
+    try {
+      const full = await gateway.getEntry(entry.id)
+      if (!full) throw new Error('找不到这条提示词')
+      const saved = await gateway.updateEntry({ ...full, favorite: !full.favorite })
+      setEntries((current) => current.map((item) => item.id === saved.id ? entryToSummary(saved) : item))
+    } catch (error) {
+      pushToast('error', describeError(error))
+    }
+  }
+
+  const duplicateEntry = async (id: string): Promise<void> => {
+    try {
+      const created = await gateway.duplicateEntry(id)
+      setEntries((current) => [entryToSummary(created), ...current])
+      setTotalEntries((current) => current + 1)
+      void refreshTags().catch(() => undefined)
+      pushToast('success', '已创建副本')
+    } catch (error) {
+      pushToast('error', describeError(error))
+    }
+  }
+
+  const deleteEntry = async (id: string): Promise<void> => {
+    try {
+      await gateway.deleteEntry(id)
+      await refreshTags()
+      const remaining = entries.filter((entry) => entry.id !== id)
+      setEntries(remaining)
+      setTotalEntries((current) => Math.max(0, current - 1))
+      if (selectedId === id) {
+        setSelectedId(null)
+        setDraftEntry(null)
+        draftRef.current = null
+        setActiveMediaId(null)
+        setSaveStatus('idle')
+        dirtyRef.current = false
+        setView('gallery')
+        window.setTimeout(() => document.querySelector<HTMLElement>('.gallery-view')?.scrollTo({ top: galleryScrollRef.current }), 0)
+      }
+      pushToast('success', '提示词已删除')
+    } catch (error) {
+      pushToast('error', describeError(error))
+    } finally {
+      setDeleteTargetId(null)
+    }
+  }
+
+  const requestDelete = (id: string): void => {
+    if (settings.confirmBeforeDelete) setDeleteTargetId(id)
+    else void deleteEntry(id)
+  }
+
+  const refreshEntry = async (id: string, preferredMediaId?: string): Promise<void> => {
+    const updated = await gateway.getEntry(id)
+    if (!updated) throw new Error('找不到这条提示词')
+    setEntries((current) => current.map((item) => item.id === id ? entryToSummary(updated) : item))
+    if (selectedId === id || draftRef.current?.id === id) {
+      setDraftEntry(updated)
+      draftRef.current = updated
+      setActiveMediaId(preferredMediaId ?? updated.coverMediaId ?? updated.media[0]?.id ?? null)
+      setSaveStatus('idle')
+    }
+  }
+
+  const importMedia = async (attachToCurrent: boolean): Promise<void> => {
+    if (!attachToCurrent) {
+      await openImportDialog()
+      return
+    }
+    setMediaBusy(true)
+    try {
+      const target = draftRef.current
+      if (!target) return
+      let importedId: string | undefined
+      const result = await gateway.importMedia(target.id)
+      importedId = result.imported.at(-1)?.id
+      if (result.skipped.length) pushToast('info', `${result.skipped.length} 个文件未导入`)
+      await refreshEntry(target.id, importedId)
+    } catch (error) {
+      pushToast('error', describeError(error))
+    } finally {
+      setMediaBusy(false)
+    }
+  }
+
+  const confirmCreate = async (input: EntryCreateInput): Promise<void> => {
+    const request = createRequest
+    if (!request) return
+    const target = await createEntry(input)
+    if (!target) return
+    if (request.paths.length > 0) {
+      setMediaBusy(true)
+      try {
+        const result = await gateway.importMediaPaths(target.id, request.paths)
+        await refreshEntry(target.id, result.imported.at(-1)?.id)
+        if (result.skipped.length) pushToast('info', `${result.skipped.length} 个文件未导入`)
+      } catch (error) {
+        pushToast('error', describeError(error))
+      } finally {
+        setMediaBusy(false)
+      }
+    }
+    setCreateRequest(null)
+    await refreshTags()
+  }
+
+  const importDroppedMedia = async (files: File[]): Promise<void> => {
+    if (!draftRef.current) return
+    setMediaBusy(true)
+    try {
+      const entryId = draftRef.current.id
+      const result = await gateway.importDroppedMedia(entryId, files)
+      await refreshEntry(entryId, result.imported.at(-1)?.id)
+      if (result.skipped.length) pushToast('info', `${result.skipped.length} 个文件未导入`)
+    } catch (error) {
+      pushToast('error', describeError(error))
+    } finally {
+      setMediaBusy(false)
+    }
+  }
+
+  const setCover = async (mediaId: string): Promise<void> => {
+    if (!draftRef.current) return
+    try {
+      const id = draftRef.current.id
+      await gateway.setCover(id, mediaId)
+      await refreshEntry(id, mediaId)
+      pushToast('success', '封面已更新')
+    } catch (error) {
+      pushToast('error', describeError(error))
+    }
+  }
+
+  const removeMedia = async (mediaId: string): Promise<void> => {
+    if (!draftRef.current) return
+    try {
+      const id = draftRef.current.id
+      await gateway.removeMedia(id, mediaId)
+      await refreshEntry(id)
+    } catch (error) {
+      pushToast('error', describeError(error))
+    }
+  }
+
+  const reorderMedia = async (mediaIds: string[]): Promise<void> => {
+    if (!draftRef.current) return
+    try {
+      const id = draftRef.current.id
+      await gateway.reorderMedia(id, mediaIds)
+      await refreshEntry(id, activeMediaId ?? undefined)
+    } catch (error) {
+      pushToast('error', describeError(error))
+    }
+  }
+
+  const saveThumbnail = async (mediaId: string, bytes: Uint8Array): Promise<void> => {
+    try {
+      const updatedMedia = await gateway.saveThumbnail(mediaId, bytes)
+      if (!draftRef.current) return
+      const updatedEntry = {
+        ...draftRef.current,
+        media: draftRef.current.media.map((media) => media.id === mediaId ? updatedMedia : media)
+      }
+      draftRef.current = updatedEntry
+      setDraftEntry(updatedEntry)
+      setEntries((current) => current.map((summary) => summary.id === updatedEntry.id ? entryToSummary(updatedEntry) : summary))
+    } catch {
+      // Thumbnail generation is a cache optimization and must not interrupt editing.
+    }
+  }
+
+  const updateMediaMetadata = async (
+    mediaId: string,
+    input: { width?: number; height?: number; duration?: number }
+  ): Promise<void> => {
+    try {
+      const updatedMedia = await gateway.updateMediaMetadata(mediaId, input)
+      if (!draftRef.current) return
+      const updatedEntry = {
+        ...draftRef.current,
+        media: draftRef.current.media.map((media) => media.id === mediaId ? updatedMedia : media)
+      }
+      draftRef.current = updatedEntry
+      setDraftEntry(updatedEntry)
+      setEntries((current) => current.map((summary) => summary.id === updatedEntry.id ? entryToSummary(updatedEntry) : summary))
+    } catch {
+      // Metadata improves the gallery but must not interrupt prompt editing.
+    }
+  }
+
+  const openSettings = (tab: SettingsTab = 'general'): void => {
+    setSettingsTab(tab)
+    setSettingsOpen(true)
+  }
+
+  const saveSettings = async (value: { settings: Settings; categories: Category[]; platforms: Platform[] }): Promise<void> => {
+    try {
+      const [nextSettings, nextCategories, nextPlatforms] = await Promise.all([
+        gateway.saveSettings(value.settings),
+        gateway.saveCategories(categories, value.categories),
+        gateway.savePlatforms(platforms, value.platforms)
+      ])
+      setSettings(nextSettings)
+      setCategories(nextCategories)
+      setPlatforms(nextPlatforms)
+      pushToast('success', '设置已保存')
+    } catch (error) {
+      pushToast('error', describeError(error))
+      throw error
+    }
+  }
+
+  const changeView = (next: WorkspaceView): void => {
+    if (view === 'gallery') galleryScrollRef.current = document.querySelector<HTMLElement>('.gallery-view')?.scrollTop ?? 0
+    setView(next)
+    if (next === 'gallery') window.setTimeout(() => document.querySelector<HTMLElement>('.gallery-view')?.scrollTo({ top: galleryScrollRef.current }), 0)
+  }
+
+  const changeDensity = (density: GalleryDensity): void => {
+    const next = { ...settings, galleryDensity: density }
+    setSettings(next)
+    void gateway.saveSettings(next).catch((error) => pushToast('error', describeError(error)))
+  }
+
+  const cycleTheme = (): void => {
+    const theme: Settings['theme'] = settings.theme === 'dark' ? 'light' : settings.theme === 'light' ? 'system' : 'dark'
+    const next = { ...settings, theme }
+    setSettings(next)
+    void gateway.saveSettings(next).catch((error) => pushToast('error', describeError(error)))
+  }
+
+  const openGalleryEntry = async (id: string): Promise<void> => {
+    await selectEntry(id)
+    changeView('editor')
+  }
+
+  const copyOnly = async (): Promise<void> => {
+    if (!draftRef.current?.positivePrompt.trim()) return
+    try {
+      await gateway.copyText(formatCompletePrompt(draftRef.current))
+      pushToast('success', '完整提示词已复制')
+    } catch (error) {
+      pushToast('error', describeError(error))
+    }
+  }
+
+  const copyAndOpen = async (): Promise<void> => {
+    if (!draftRef.current?.positivePrompt.trim()) return
+    const platform = platforms.find((item) => item.id === draftRef.current?.platformId) ?? null
+    try {
+      await gateway.copyAndOpen(formatCompletePrompt(draftRef.current), platform)
+      pushToast('success', platform ? `已复制完整提示词并打开 ${platform.name}` : '完整提示词已复制')
+    } catch (error) {
+      pushToast('error', describeError(error))
+    }
+  }
+
+  return (
+    <div className="app-shell">
+      <TopBar
+        query={query}
+        categoryId={categoryId}
+        kind={kindFilter}
+        favoriteOnly={favoriteOnly}
+        libraryActive={view === 'gallery'}
+        theme={settings.theme}
+        categories={categories}
+        onQueryChange={setQuery}
+        onCategoryChange={setCategoryId}
+        onKindChange={setKindFilter}
+        onFavoriteChange={setFavoriteOnly}
+        onOpenLibrary={() => changeView('gallery')}
+        onNew={openCreateDialog}
+        onImport={() => void openImportDialog()}
+        onOpenSettings={() => openSettings()}
+        onThemeCycle={cycleTheme}
+        onWindowAction={(action) => void gateway.windowAction(action)}
+      />
+
+      {initializationError ? (
+        <main className="fatal-state">
+          <div className="fatal-state__icon"><Database size={28} /></div>
+          <h1>无法打开资料库</h1>
+          <p>{initializationError}</p>
+          <button type="button" className="button button--primary" onClick={() => void initialize()}><RefreshCw size={16} />重新载入</button>
+        </main>
+      ) : view === 'gallery' ? (
+        <GalleryView
+          entries={entries}
+          total={totalEntries}
+          loading={loading}
+          loadingMore={loadingMore}
+          hasMore={entries.length < totalEntries}
+          density={settings.galleryDensity}
+          tags={tags}
+          activeTagId={activeTagId}
+          hasFilters={hasFilters}
+          onDensityChange={changeDensity}
+          onTagChange={setActiveTagId}
+          onOpen={(id) => void openGalleryEntry(id)}
+          onToggleFavorite={(entry) => void toggleFavorite(entry)}
+          onDuplicate={(id) => void duplicateEntry(id)}
+          onDelete={requestDelete}
+          onLoadMore={() => void loadMore()}
+          onClearFilters={clearFilters}
+          onNew={openCreateDialog}
+        />
+      ) : (
+        <main className="editor-workspace">
+          <div className="editor-workspace__left">
+            <MediaStage
+              entry={draftEntry}
+              activeMediaId={activeMediaId}
+              busy={mediaBusy}
+              onBack={() => changeView('gallery')}
+              onActiveMediaChange={setActiveMediaId}
+              onImport={() => void importMedia(true)}
+              onDropFiles={(files) => void importDroppedMedia(files)}
+              onSetCover={(id) => void setCover(id)}
+              onRemove={(id) => void removeMedia(id)}
+              onReorder={(ids) => void reorderMedia(ids)}
+              onMetadata={(id, metadata) => void updateMediaMetadata(id, metadata)}
+              onThumbnail={(id, bytes) => void saveThumbnail(id, bytes)}
+              onRetry={() => selectedId && void refreshEntry(selectedId)}
+            />
+            <EntryList
+              entries={entries}
+              selectedId={selectedId}
+              total={totalEntries}
+              loading={loading}
+              loadingMore={loadingMore}
+              hasMore={entries.length < totalEntries}
+              hasFilters={hasFilters}
+              onSelect={(id) => void selectEntry(id)}
+              onToggleFavorite={(entry) => void toggleFavorite(entry)}
+              onDuplicate={(id) => void duplicateEntry(id)}
+              onDelete={requestDelete}
+              onLoadMore={() => void loadMore()}
+              onClearFilters={clearFilters}
+              onNew={openCreateDialog}
+            />
+          </div>
+          <EditorForm
+            entry={draftEntry}
+            categories={categories}
+            platforms={platforms}
+            saveStatus={saveStatus}
+            onPatch={patchDraft}
+            onRetrySave={() => draftRef.current && void persistDraft(draftRef.current, editSequenceRef.current)}
+            onToggleFavorite={() => draftRef.current && void toggleFavorite(draftRef.current)}
+            onCopyAndOpen={() => void copyAndOpen()}
+            onCopyOnly={() => void copyOnly()}
+            onDuplicate={() => selectedId && void duplicateEntry(selectedId)}
+            onExport={() => selectedId && void gateway.exportEntry(selectedId).then((path) => path && pushToast('success', '条目已导出')).catch((error) => pushToast('error', describeError(error)))}
+            onDelete={() => selectedId && requestDelete(selectedId)}
+            onOpenSettings={openSettings}
+            onNew={openCreateDialog}
+          />
+        </main>
+      )}
+
+      <CreateEntryDialog
+        open={createRequest !== null}
+        mode={createRequest?.mode ?? 'new'}
+        initialTitle={createRequest?.initialTitle ?? ''}
+        initialKind={createRequest?.initialKind ?? settings.defaultKind}
+        importCount={createRequest?.paths.length ?? 0}
+        categories={categories}
+        tags={tags}
+        onClose={() => setCreateRequest(null)}
+        onCreateCategory={createCategory}
+        onConfirm={confirmCreate}
+      />
+
+      <SettingsDialog
+        open={settingsOpen}
+        initialTab={settingsTab}
+        settings={settings}
+        categories={categories}
+        platforms={platforms}
+        onClose={() => setSettingsOpen(false)}
+        onSave={saveSettings}
+        onBackup={async () => {
+          try { const path = await gateway.createBackup(); if (path) pushToast('success', '完整备份已创建') } catch (error) { pushToast('error', describeError(error)); throw error }
+        }}
+        onRestore={async () => {
+          try {
+            const restored = await gateway.restoreBackup()
+            if (restored) { pushToast('success', '备份已恢复'); await initialize() }
+          } catch (error) { pushToast('error', describeError(error)); throw error }
+        }}
+      />
+
+      <ConfirmDialog
+        open={deleteTargetId !== null}
+        title="删除这条提示词？"
+        description="条目和关联关系将被移除。未被其他条目使用的媒体会一并清理。"
+        confirmLabel="删除"
+        destructive
+        onClose={() => setDeleteTargetId(null)}
+        onConfirm={() => deleteTargetId && void deleteEntry(deleteTargetId)}
+      />
+      <ToastRegion toasts={toasts} onDismiss={(id) => setToasts((current) => current.filter((toast) => toast.id !== id))} />
+    </div>
+  )
+}
