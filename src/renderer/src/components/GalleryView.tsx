@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  Check,
   Copy,
   Grid2X2,
   Heart,
@@ -13,7 +14,7 @@ import {
   Trash2,
   Video
 } from 'lucide-react'
-import type { EntrySummary, GalleryState, Tag } from '../../../shared/models'
+import type { Category, EntrySummary, GalleryState, Tag } from '../../../shared/models'
 import { IconButton } from './IconButton'
 
 type GalleryDensity = GalleryState['density']
@@ -25,6 +26,7 @@ interface GalleryViewProps {
   loadingMore: boolean
   hasMore: boolean
   density: GalleryDensity
+  categories: Category[]
   tags: Tag[]
   activeTagId: string | null
   hasFilters: boolean
@@ -34,6 +36,9 @@ interface GalleryViewProps {
   onToggleFavorite: (entry: EntrySummary) => void
   onDuplicate: (id: string) => void
   onDelete: (id: string) => void
+  onBulkCategoryChange: (ids: string[], categoryId: string | null) => Promise<void>
+  onBulkTagAdd: (ids: string[], tagName: string) => Promise<void>
+  onBulkDelete: (ids: string[]) => Promise<void>
   onLoadMore: () => void
   onClearFilters: () => void
   onNew: () => void
@@ -51,6 +56,7 @@ export function GalleryView({
   loadingMore,
   hasMore,
   density,
+  categories,
   tags,
   activeTagId,
   hasFilters,
@@ -60,12 +66,19 @@ export function GalleryView({
   onToggleFavorite,
   onDuplicate,
   onDelete,
+  onBulkCategoryChange,
+  onBulkTagAdd,
+  onBulkDelete,
   onLoadMore,
   onClearFilters,
   onNew
 }: GalleryViewProps): React.JSX.Element {
   const gridRef = useRef<HTMLDivElement>(null)
   const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number } | null>(null)
+  const [selectionMode, setSelectionMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [lastSelectedIndex, setLastSelectedIndex] = useState<number | null>(null)
+  const [bulkWorking, setBulkWorking] = useState(false)
   useEffect(() => {
     if (!contextMenu) return
     const dismiss = (): void => setContextMenu(null)
@@ -76,6 +89,61 @@ export function GalleryView({
       window.removeEventListener('blur', dismiss)
     }
   }, [contextMenu])
+
+  useEffect(() => {
+    const visibleIds = new Set(entries.map((entry) => entry.id))
+    setSelectedIds((current) => new Set([...current].filter((id) => visibleIds.has(id))))
+  }, [entries])
+
+  useEffect(() => {
+    if (!selectionMode) return
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      const target = event.target as HTMLElement | null
+      if (target?.matches('input, textarea, select')) return
+      if (event.key === 'Escape') {
+        setSelectionMode(false)
+        setSelectedIds(new Set())
+        setLastSelectedIndex(null)
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLocaleLowerCase() === 'a') {
+        event.preventDefault()
+        setSelectedIds(new Set(entries.map((entry) => entry.id)))
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [entries, selectionMode])
+
+  const exitSelection = (): void => {
+    setSelectionMode(false)
+    setSelectedIds(new Set())
+    setLastSelectedIndex(null)
+  }
+
+  const toggleSelection = (id: string, index: number, range: boolean): void => {
+    setSelectedIds((current) => {
+      const next = new Set(current)
+      if (range && lastSelectedIndex !== null) {
+        const start = Math.min(lastSelectedIndex, index)
+        const end = Math.max(lastSelectedIndex, index)
+        for (let candidate = start; candidate <= end; candidate++) next.add(entries[candidate].id)
+      } else if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+    setLastSelectedIndex(index)
+  }
+
+  const runBulkAction = async (action: (ids: string[]) => Promise<void>): Promise<void> => {
+    if (selectedIds.size === 0 || bulkWorking) return
+    setBulkWorking(true)
+    try {
+      await action([...selectedIds])
+    } catch {
+      // The app-level handler reports the actionable error in a toast.
+    } finally {
+      setBulkWorking(false)
+    }
+  }
 
   const moveFocus = (event: React.KeyboardEvent, currentIndex: number): void => {
     if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return
@@ -114,38 +182,79 @@ export function GalleryView({
         if (hasMore && !loadingMore && element.scrollHeight - element.scrollTop - element.clientHeight < 320) onLoadMore()
       }}
     >
-      <div className="gallery-tagbar-shell">
-        <div className="gallery-tagbar__label"><Tags size={15} /><span>标签</span></div>
-        <nav className="gallery-tagbar" role="tablist" aria-label="按标签筛选素材">
-          <button type="button" role="tab" aria-selected={activeTagId === null} className={activeTagId === null ? 'is-active' : ''} onClick={() => onTagChange(null)}>全部素材</button>
-          {tags.map((tag) => (
+      <div className="gallery-toolbar">
+        <div className="gallery-toolbar__summary">
+          <strong>{total}</strong>
+          <span>项素材</span>
+        </div>
+        {selectionMode ? (
+          <div className="gallery-bulkbar" aria-label="批量操作">
+            <strong>已选择 {selectedIds.size} 项</strong>
+            <button type="button" className="button button--quiet button--compact" onClick={() => setSelectedIds(new Set(entries.map((entry) => entry.id)))}>全选</button>
+            <select
+              aria-label="批量修改主分类"
+              value=""
+              disabled={bulkWorking || selectedIds.size === 0}
+              onChange={(event) => {
+                const value = event.target.value
+                if (value) void runBulkAction((ids) => onBulkCategoryChange(ids, value === '__none__' ? null : value))
+              }}
+            >
+              <option value="">修改主分类…</option>
+              <option value="__none__">清除主分类</option>
+              {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+            </select>
+            <select
+              aria-label="批量添加内容标签"
+              value=""
+              disabled={bulkWorking || selectedIds.size === 0 || tags.length === 0}
+              onChange={(event) => {
+                if (event.target.value) void runBulkAction((ids) => onBulkTagAdd(ids, event.target.value))
+              }}
+            >
+              <option value="">添加内容标签…</option>
+              {tags.map((tag) => <option key={tag.id} value={tag.name}>{tag.name}</option>)}
+            </select>
             <button
               type="button"
-              role="tab"
-              aria-selected={activeTagId === tag.id}
-              className={activeTagId === tag.id ? 'is-active' : ''}
-              key={tag.id}
-              title={tag.name}
-              onClick={() => onTagChange(tag.id)}
+              className="button button--compact gallery-bulkbar__delete"
+              disabled={bulkWorking || selectedIds.size === 0}
+              onClick={() => void runBulkAction(onBulkDelete)}
             >
-              #{tag.name}
+              <Trash2 size={14} />删除
             </button>
-          ))}
-          {tags.length === 0 && <span className="gallery-tagbar__empty">创建素材时添加标签后会显示在这里</span>}
-        </nav>
-      </div>
-
-      <div className="gallery-header">
-        <div>
-          <span className="panel-kicker">视觉资料库</span>
-          <h1>媒体总览</h1>
-          <p>{total} 条提示词</p>
-        </div>
-        <div className="gallery-density" role="group" aria-label="缩略图密度">
-          <IconButton label="紧凑缩略图" active={density === 'compact'} onClick={() => onDensityChange('compact')}><Grid2X2 size={15} /></IconButton>
-          <IconButton label="舒适缩略图" active={density === 'comfortable'} onClick={() => onDensityChange('comfortable')}><LayoutGrid size={16} /></IconButton>
-          <IconButton label="大缩略图" active={density === 'large'} onClick={() => onDensityChange('large')}><Maximize size={15} /></IconButton>
-        </div>
+            <IconButton label="退出选择" onClick={exitSelection}><span className="gallery-bulkbar__close">×</span></IconButton>
+          </div>
+        ) : (
+          <>
+            <div className="gallery-tagbar__label"><Tags size={15} /><span>内容标签</span></div>
+            <nav className="gallery-tagbar" role="tablist" aria-label="按标签筛选素材">
+              <button type="button" role="tab" aria-selected={activeTagId === null} className={activeTagId === null ? 'is-active' : ''} onClick={() => onTagChange(null)}>全部素材</button>
+              {tags.map((tag) => (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTagId === tag.id}
+                  className={activeTagId === tag.id ? 'is-active' : ''}
+                  key={tag.id}
+                  title={tag.name}
+                  onClick={() => onTagChange(tag.id)}
+                >
+                  #{tag.name}
+                </button>
+              ))}
+              {tags.length === 0 && <span className="gallery-tagbar__empty">创建素材时添加标签后会显示在这里</span>}
+            </nav>
+            <button type="button" className="button button--quiet button--compact gallery-select-mode" onClick={() => setSelectionMode(true)}>
+              <Check size={14} /><span>选择</span>
+            </button>
+            <div className="gallery-density" role="group" aria-label="缩略图密度">
+              <IconButton label="紧凑缩略图" active={density === 'compact'} onClick={() => onDensityChange('compact')}><Grid2X2 size={15} /></IconButton>
+              <IconButton label="舒适缩略图" active={density === 'comfortable'} onClick={() => onDensityChange('comfortable')}><LayoutGrid size={16} /></IconButton>
+              <IconButton label="大缩略图" active={density === 'large'} onClick={() => onDensityChange('large')}><Maximize size={15} /></IconButton>
+            </div>
+          </>
+        )}
       </div>
 
       {loading ? (
@@ -166,15 +275,26 @@ export function GalleryView({
           {entries.map((entry, index) => {
             const cover = entry.cover
             const category = entry.category
+            const selected = selectedIds.has(entry.id)
             return (
               <article
-                className="gallery-card"
+                className={`gallery-card ${selectionMode ? 'is-selecting' : ''} ${selected ? 'is-selected' : ''}`}
                 key={entry.id}
                 tabIndex={0}
                 data-gallery-card
-                onClick={() => onOpen(entry.id)}
+                aria-selected={selectionMode ? selected : undefined}
+                onClick={(event) => {
+                  if (selectionMode || event.ctrlKey || event.metaKey) {
+                    if (!selectionMode) setSelectionMode(true)
+                    toggleSelection(entry.id, index, event.shiftKey)
+                  } else onOpen(entry.id)
+                }}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter') onOpen(entry.id)
+                  if (event.key === 'Enter' || (selectionMode && event.key === ' ')) {
+                    event.preventDefault()
+                    if (selectionMode) toggleSelection(entry.id, index, event.shiftKey)
+                    else onOpen(entry.id)
+                  }
                   else moveFocus(event, index)
                 }}
                 onContextMenu={(event) => {
@@ -186,6 +306,20 @@ export function GalleryView({
                   })
                 }}
               >
+                {selectionMode && (
+                  <button
+                    type="button"
+                    className={`gallery-card__selector ${selected ? 'is-selected' : ''}`}
+                    aria-label={selected ? `取消选择 ${entry.title}` : `选择 ${entry.title}`}
+                    aria-pressed={selected}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      toggleSelection(entry.id, index, event.shiftKey)
+                    }}
+                  >
+                    {selected && <Check size={14} strokeWidth={2.6} />}
+                  </button>
+                )}
                 <div className={`gallery-card__media gallery-card__media--${entry.kind}`}>
                   {cover ? (
                     cover.thumbnailUrl || cover.kind === 'image' ? (
@@ -206,7 +340,7 @@ export function GalleryView({
                   {cover?.kind === 'video' && (
                     <span className="video-badge"><Play size={11} fill="currentColor" />{formatDuration(cover.duration)}</span>
                   )}
-                  <IconButton
+                  {!selectionMode && <IconButton
                     label={entry.favorite ? '取消收藏' : '收藏'}
                     active={entry.favorite}
                     className="gallery-card__favorite"
@@ -216,12 +350,12 @@ export function GalleryView({
                     }}
                   >
                     <Heart size={16} fill={entry.favorite ? 'currentColor' : 'none'} />
-                  </IconButton>
+                  </IconButton>}
                 </div>
                 <div className="gallery-card__body">
                   <strong>{entry.title || '未命名提示词'}</strong>
                   <div className="gallery-card__meta">
-                    <span>{category?.name ?? '未分类'}</span>
+                    <span>{category?.name ?? '未设置主分类'}</span>
                     <span>{entry.mediaCount ? `${entry.mediaCount} 项媒体` : '暂无媒体'}</span>
                   </div>
                   {entry.tags.length > 0 && (
@@ -230,7 +364,21 @@ export function GalleryView({
                     </div>
                   )}
                 </div>
-                <IconButton label="更多操作" className="gallery-card__more"><MoreHorizontal size={16} /></IconButton>
+                {!selectionMode && <IconButton
+                  label="更多操作"
+                  className="gallery-card__more"
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    const bounds = event.currentTarget.getBoundingClientRect()
+                    setContextMenu({
+                      id: entry.id,
+                      x: Math.max(8, Math.min(bounds.right - 148, window.innerWidth - 156)),
+                      y: Math.max(8, Math.min(bounds.bottom + 4, window.innerHeight - 116))
+                    })
+                  }}
+                >
+                  <MoreHorizontal size={16} />
+                </IconButton>}
               </article>
             )
           })}
@@ -241,9 +389,9 @@ export function GalleryView({
 
       {contextMenu && (
         <div className="context-menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={(event) => event.stopPropagation()}>
-          <button type="button" onClick={() => onOpen(contextMenu.id)}><LayoutGrid size={14} />打开编辑</button>
-          <button type="button" onClick={() => onDuplicate(contextMenu.id)}><Copy size={14} />复制副本</button>
-          <button type="button" className="danger-action" onClick={() => onDelete(contextMenu.id)}><Trash2 size={14} />删除</button>
+          <button type="button" onClick={() => { const id = contextMenu.id; setContextMenu(null); onOpen(id) }}><LayoutGrid size={14} />打开详情</button>
+          <button type="button" onClick={() => { const id = contextMenu.id; setContextMenu(null); onDuplicate(id) }}><Copy size={14} />复制副本</button>
+          <button type="button" className="danger-action" onClick={() => { const id = contextMenu.id; setContextMenu(null); onDelete(id) }}><Trash2 size={14} />删除</button>
         </div>
       )}
     </main>

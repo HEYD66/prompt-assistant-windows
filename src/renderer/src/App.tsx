@@ -17,8 +17,8 @@ import { formatCompletePrompt } from '../../shared/prompt-format'
 import { gateway } from './api'
 import { ConfirmDialog, SettingsDialog } from './components/Dialogs'
 import { CreateEntryDialog } from './components/CreateEntryDialog'
+import { DetailBar } from './components/DetailBar'
 import { EditorForm } from './components/EditorForm'
-import { EntryList } from './components/EntryList'
 import { GalleryView } from './components/GalleryView'
 import { MediaStage } from './components/MediaStage'
 import { ToastRegion, type ToastItem } from './components/ToastRegion'
@@ -88,7 +88,7 @@ export default function App(): React.JSX.Element {
   const [mediaBusy, setMediaBusy] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
-  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null)
+  const [deleteTargetIds, setDeleteTargetIds] = useState<string[]>([])
   const [createRequest, setCreateRequest] = useState<CreateRequest | null>(null)
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const [editSequence, setEditSequence] = useState(0)
@@ -404,14 +404,56 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  const deleteEntry = async (id: string): Promise<void> => {
+  const bulkChangeCategory = async (ids: string[], nextCategoryId: string | null): Promise<void> => {
     try {
-      await gateway.deleteEntry(id)
+      const savedEntries: Entry[] = []
+      for (const id of ids) {
+        const entry = await gateway.getEntry(id)
+        if (entry) savedEntries.push(await gateway.updateEntry({ ...entry, categoryId: nextCategoryId }))
+      }
+      const savedById = new Map(savedEntries.map((entry) => [entry.id, entry]))
+      setEntries((current) => current.map((entry) => {
+        const saved = savedById.get(entry.id)
+        return saved ? entryToSummary(saved) : entry
+      }))
+      pushToast('success', `已更新 ${savedEntries.length} 项素材的主分类`)
+    } catch (error) {
+      pushToast('error', describeError(error))
+      throw error
+    }
+  }
+
+  const bulkAddTag = async (ids: string[], tagName: string): Promise<void> => {
+    try {
+      const savedEntries: Entry[] = []
+      for (const id of ids) {
+        const entry = await gateway.getEntry(id)
+        if (!entry || entry.tags.some((tag) => tag.name.toLocaleLowerCase() === tagName.toLocaleLowerCase())) continue
+        const tag: Tag = { id: `draft-${tagName}`, name: tagName, createdAt: new Date().toISOString() }
+        savedEntries.push(await gateway.updateEntry({ ...entry, tags: [...entry.tags, tag] }))
+      }
+      const savedById = new Map(savedEntries.map((entry) => [entry.id, entry]))
+      setEntries((current) => current.map((entry) => {
+        const saved = savedById.get(entry.id)
+        return saved ? entryToSummary(saved) : entry
+      }))
       await refreshTags()
-      const remaining = entries.filter((entry) => entry.id !== id)
-      setEntries(remaining)
-      setTotalEntries((current) => Math.max(0, current - 1))
-      if (selectedId === id) {
+      pushToast('success', savedEntries.length ? `已为 ${savedEntries.length} 项素材添加标签` : '所选素材已包含该标签')
+    } catch (error) {
+      pushToast('error', describeError(error))
+      throw error
+    }
+  }
+
+  const deleteEntries = async (ids: string[]): Promise<void> => {
+    const uniqueIds = [...new Set(ids)]
+    try {
+      for (const id of uniqueIds) await gateway.deleteEntry(id)
+      await refreshTags()
+      const deletedIds = new Set(uniqueIds)
+      setEntries((current) => current.filter((entry) => !deletedIds.has(entry.id)))
+      setTotalEntries((current) => Math.max(0, current - uniqueIds.length))
+      if (selectedId && deletedIds.has(selectedId)) {
         setSelectedId(null)
         setDraftEntry(null)
         draftRef.current = null
@@ -421,17 +463,25 @@ export default function App(): React.JSX.Element {
         setView('gallery')
         window.setTimeout(() => document.querySelector<HTMLElement>('.gallery-view')?.scrollTo({ top: galleryScrollRef.current }), 0)
       }
-      pushToast('success', '提示词已删除')
+      pushToast('success', uniqueIds.length === 1 ? '素材已删除' : `已删除 ${uniqueIds.length} 项素材`)
     } catch (error) {
       pushToast('error', describeError(error))
     } finally {
-      setDeleteTargetId(null)
+      setDeleteTargetIds([])
     }
   }
 
   const requestDelete = (id: string): void => {
-    if (settings.confirmBeforeDelete) setDeleteTargetId(id)
-    else void deleteEntry(id)
+    if (settings.confirmBeforeDelete) setDeleteTargetIds([id])
+    else void deleteEntries([id])
+  }
+
+  const requestBulkDelete = async (ids: string[]): Promise<void> => {
+    if (settings.confirmBeforeDelete) {
+      setDeleteTargetIds(ids)
+      return
+    }
+    await deleteEntries(ids)
   }
 
   const refreshEntry = async (id: string, preferredMediaId?: string): Promise<void> => {
@@ -618,11 +668,11 @@ export default function App(): React.JSX.Element {
     changeView('editor')
   }
 
-  const copyOnly = async (): Promise<void> => {
+  const copyPositive = async (): Promise<void> => {
     if (!draftRef.current?.positivePrompt.trim()) return
     try {
-      await gateway.copyText(formatCompletePrompt(draftRef.current))
-      pushToast('success', '完整提示词已复制')
+      await gateway.copyText(draftRef.current.positivePrompt)
+      pushToast('success', '正向提示词已复制')
     } catch (error) {
       pushToast('error', describeError(error))
     }
@@ -676,6 +726,7 @@ export default function App(): React.JSX.Element {
           loadingMore={loadingMore}
           hasMore={entries.length < totalEntries}
           density={settings.galleryDensity}
+          categories={categories}
           tags={tags}
           activeTagId={activeTagId}
           hasFilters={hasFilters}
@@ -685,62 +736,55 @@ export default function App(): React.JSX.Element {
           onToggleFavorite={(entry) => void toggleFavorite(entry)}
           onDuplicate={(id) => void duplicateEntry(id)}
           onDelete={requestDelete}
+          onBulkCategoryChange={bulkChangeCategory}
+          onBulkTagAdd={bulkAddTag}
+          onBulkDelete={requestBulkDelete}
           onLoadMore={() => void loadMore()}
           onClearFilters={clearFilters}
           onNew={openCreateDialog}
         />
       ) : (
-        <main className="editor-workspace">
-          <div className="editor-workspace__left">
-            <MediaStage
-              entry={draftEntry}
-              activeMediaId={activeMediaId}
-              busy={mediaBusy}
-              onBack={() => changeView('gallery')}
-              onActiveMediaChange={setActiveMediaId}
-              onImport={() => void importMedia(true)}
-              onDropFiles={(files) => void importDroppedMedia(files)}
-              onSetCover={(id) => void setCover(id)}
-              onRemove={(id) => void removeMedia(id)}
-              onReorder={(ids) => void reorderMedia(ids)}
-              onMetadata={(id, metadata) => void updateMediaMetadata(id, metadata)}
-              onThumbnail={(id, bytes) => void saveThumbnail(id, bytes)}
-              onRetry={() => selectedId && void refreshEntry(selectedId)}
-            />
-            <EntryList
-              entries={entries}
-              selectedId={selectedId}
-              total={totalEntries}
-              loading={loading}
-              loadingMore={loadingMore}
-              hasMore={entries.length < totalEntries}
-              hasFilters={hasFilters}
-              onSelect={(id) => void selectEntry(id)}
-              onToggleFavorite={(entry) => void toggleFavorite(entry)}
-              onDuplicate={(id) => void duplicateEntry(id)}
-              onDelete={requestDelete}
-              onLoadMore={() => void loadMore()}
-              onClearFilters={clearFilters}
-              onNew={openCreateDialog}
-            />
-          </div>
-          <EditorForm
+        <div className="detail-view">
+          <DetailBar
             entry={draftEntry}
-            categories={categories}
-            platforms={platforms}
             saveStatus={saveStatus}
-            onPatch={patchDraft}
+            onBack={() => changeView('gallery')}
+            onTitleChange={(title) => patchDraft({ title })}
             onRetrySave={() => draftRef.current && void persistDraft(draftRef.current, editSequenceRef.current)}
             onToggleFavorite={() => draftRef.current && void toggleFavorite(draftRef.current)}
-            onCopyAndOpen={() => void copyAndOpen()}
-            onCopyOnly={() => void copyOnly()}
-            onDuplicate={() => selectedId && void duplicateEntry(selectedId)}
-            onExport={() => selectedId && void gateway.exportEntry(selectedId).then((path) => path && pushToast('success', '条目已导出')).catch((error) => pushToast('error', describeError(error)))}
-            onDelete={() => selectedId && requestDelete(selectedId)}
-            onOpenSettings={openSettings}
-            onNew={openCreateDialog}
           />
-        </main>
+          <main className="editor-workspace">
+            <div className="editor-workspace__left">
+              <MediaStage
+                entry={draftEntry}
+                activeMediaId={activeMediaId}
+                busy={mediaBusy}
+                onActiveMediaChange={setActiveMediaId}
+                onImport={() => void importMedia(true)}
+                onDropFiles={(files) => void importDroppedMedia(files)}
+                onSetCover={(id) => void setCover(id)}
+                onRemove={(id) => void removeMedia(id)}
+                onReorder={(ids) => void reorderMedia(ids)}
+                onMetadata={(id, metadata) => void updateMediaMetadata(id, metadata)}
+                onThumbnail={(id, bytes) => void saveThumbnail(id, bytes)}
+                onRetry={() => selectedId && void refreshEntry(selectedId)}
+              />
+            </div>
+            <EditorForm
+              entry={draftEntry}
+              categories={categories}
+              platforms={platforms}
+              onPatch={patchDraft}
+              onCopyAndOpen={() => void copyAndOpen()}
+              onCopyPositive={() => void copyPositive()}
+              onDuplicate={() => selectedId && void duplicateEntry(selectedId)}
+              onExport={() => selectedId && void gateway.exportEntry(selectedId).then((path) => path && pushToast('success', '条目已导出')).catch((error) => pushToast('error', describeError(error)))}
+              onDelete={() => selectedId && requestDelete(selectedId)}
+              onOpenSettings={openSettings}
+              onNew={openCreateDialog}
+            />
+          </main>
+        </div>
       )}
 
       <CreateEntryDialog
@@ -776,13 +820,13 @@ export default function App(): React.JSX.Element {
       />
 
       <ConfirmDialog
-        open={deleteTargetId !== null}
-        title="删除这条提示词？"
-        description="条目和关联关系将被移除。未被其他条目使用的媒体会一并清理。"
+        open={deleteTargetIds.length > 0}
+        title={deleteTargetIds.length > 1 ? `删除选中的 ${deleteTargetIds.length} 项素材？` : '删除这条素材？'}
+        description="素材和关联关系将被移除。未被其他素材使用的媒体会一并清理。"
         confirmLabel="删除"
         destructive
-        onClose={() => setDeleteTargetId(null)}
-        onConfirm={() => deleteTargetId && void deleteEntry(deleteTargetId)}
+        onClose={() => setDeleteTargetIds([])}
+        onConfirm={() => void deleteEntries(deleteTargetIds)}
       />
       <ToastRegion toasts={toasts} onDismiss={(id) => setToasts((current) => current.filter((toast) => toast.id !== id))} />
     </div>

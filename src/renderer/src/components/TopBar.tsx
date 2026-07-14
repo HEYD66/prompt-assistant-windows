@@ -61,7 +61,7 @@ export function TopBar({
   const hasAdvancedFilter = kind !== 'all' || favoriteOnly
 
   return (
-    <header className="topbar">
+    <header className="topbar app-drag-region">
       <div className="topbar__brand app-drag-region">
         <div className="brand-mark" aria-hidden="true">
           <Sparkles size={16} strokeWidth={2.2} />
@@ -83,11 +83,11 @@ export function TopBar({
       </button>
 
       <div className="topbar__workspace no-drag">
-        <button type="button" className="button button--primary button--compact" onClick={onNew}>
+        <button type="button" className="button button--primary button--compact" aria-label="新建" title="新建素材" onClick={onNew}>
           <Plus size={16} />
           <span>新建</span>
         </button>
-        <button type="button" className="button button--quiet button--compact" onClick={onImport}>
+        <button type="button" className="button button--quiet button--compact" aria-label="导入" title="导入媒体" onClick={onImport}>
           <ImagePlus size={16} />
           <span>导入</span>
         </button>

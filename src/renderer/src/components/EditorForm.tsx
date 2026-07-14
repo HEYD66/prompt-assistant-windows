@@ -1,55 +1,31 @@
 import { useState } from 'react'
 import {
-  Check,
   ChevronDown,
-  CircleAlert,
   Copy,
   Download,
   ExternalLink,
-  Heart,
   Image,
-  LoaderCircle,
   Plus,
-  RotateCw,
-  Save,
   Tag as TagIcon,
   Trash2,
   Video,
   X
 } from 'lucide-react'
 import type { Category, Entry, Platform, Tag } from '../../../shared/models'
-import type { SaveStatus } from '../ui-types'
 import { IconButton } from './IconButton'
 
 interface EditorFormProps {
   entry: Entry | null
   categories: Category[]
   platforms: Platform[]
-  saveStatus: SaveStatus
   onPatch: (patch: Partial<Entry>) => void
-  onRetrySave: () => void
-  onToggleFavorite: () => void
   onCopyAndOpen: () => void
-  onCopyOnly: () => void
+  onCopyPositive: () => void
   onDuplicate: () => void
   onExport: () => void
   onDelete: () => void
   onOpenSettings: (tab?: 'general' | 'categories' | 'platforms' | 'backup') => void
   onNew: () => void
-}
-
-function SaveIndicator({ status, onRetry }: { status: SaveStatus; onRetry: () => void }): React.JSX.Element {
-  if (status === 'saving') return <span className="save-indicator is-saving"><LoaderCircle className="spin" size={14} />正在保存</span>
-  if (status === 'dirty') return <span className="save-indicator"><Save size={14} />等待保存</span>
-  if (status === 'error') {
-    return (
-      <button type="button" className="save-indicator is-error" onClick={onRetry}>
-        <CircleAlert size={14} />保存失败，重试
-      </button>
-    )
-  }
-  if (status === 'saved') return <span className="save-indicator is-saved"><Check size={14} />已保存</span>
-  return <span className="save-indicator"><Check size={14} />已同步</span>
 }
 
 function FieldLabel({ children, optional }: { children: React.ReactNode; optional?: boolean }): React.JSX.Element {
@@ -98,12 +74,9 @@ export function EditorForm({
   entry,
   categories,
   platforms,
-  saveStatus,
   onPatch,
-  onRetrySave,
-  onToggleFavorite,
   onCopyAndOpen,
-  onCopyOnly,
+  onCopyPositive,
   onDuplicate,
   onExport,
   onDelete,
@@ -147,25 +120,6 @@ export function EditorForm({
 
   return (
     <section className="editor-panel" aria-label="素材详情编辑器">
-      <div className="editor-header">
-        <div className="editor-header__main">
-          <span className="panel-kicker">素材详情</span>
-          <input
-            className="title-input"
-            value={entry.title}
-            onChange={(event) => onPatch({ title: event.target.value })}
-            placeholder="未命名提示词"
-            aria-label="提示词标题"
-          />
-        </div>
-        <div className="editor-header__status">
-          <SaveIndicator status={saveStatus} onRetry={onRetrySave} />
-          <IconButton label={entry.favorite ? '取消收藏' : '收藏'} active={entry.favorite} onClick={onToggleFavorite}>
-            <Heart size={18} fill={entry.favorite ? 'currentColor' : 'none'} />
-          </IconButton>
-        </div>
-      </div>
-
       <div className="editor-scroll">
         <div className="kind-switch-row">
           <div className="segmented-control segmented-control--kind" aria-label="提示词类型">
@@ -191,7 +145,7 @@ export function EditorForm({
 
         <div className="form-section form-section--prompt">
           <div className="section-heading">
-            <div><span>01</span><strong>提示词内容</strong></div>
+            <strong>提示词内容</strong>
             <small>{entry.positivePrompt.length} 字</small>
           </div>
           <label className="field field--textarea field--primary">
@@ -215,7 +169,7 @@ export function EditorForm({
         </div>
 
         <div className="form-section">
-          <div className="section-heading"><div><span>02</span><strong>归档与平台</strong></div></div>
+          <div className="section-heading"><strong>归档与平台</strong></div>
           <div className="form-grid form-grid--2">
             <label className="field">
               <FieldLabel>主分类（单选）</FieldLabel>
@@ -278,7 +232,7 @@ export function EditorForm({
         </div>
 
         <div className="form-section">
-          <div className="section-heading"><div><span>03</span><strong>{entry.kind === 'image' ? '画面参数' : '视频参数'}</strong></div></div>
+          <div className="section-heading"><strong>{entry.kind === 'image' ? '画面参数' : '视频参数'}</strong></div>
           {entry.kind === 'image' ? (
             <>
               <div className="form-grid form-grid--3">
@@ -329,7 +283,7 @@ export function EditorForm({
         </div>
 
         <div className="form-section form-section--last">
-          <div className="section-heading"><div><span>04</span><strong>备注</strong></div></div>
+          <div className="section-heading"><strong>备注</strong></div>
           <label className="field field--textarea">
             <FieldLabel optional>创作记录</FieldLabel>
             <textarea value={entry.notes} onChange={(event) => onPatch({ notes: event.target.value })} placeholder="记录效果、版本差异或需要再次尝试的方向…" rows={4} />
@@ -343,12 +297,12 @@ export function EditorForm({
           <IconButton label="导出条目" onClick={onExport}><Download size={17} /></IconButton>
           <IconButton label="删除条目" variant="danger" onClick={onDelete}><Trash2 size={17} /></IconButton>
         </div>
-        <button type="button" className="button button--quiet copy-button" onClick={onCopyOnly} disabled={!entry.positivePrompt.trim()}>
-          <Copy size={16} />复制完整提示词
+        <button type="button" className="button button--quiet copy-button" onClick={onCopyPositive} disabled={!entry.positivePrompt.trim()}>
+          <Copy size={16} />仅复制正向
         </button>
         <button type="button" className="button button--primary launch-button" onClick={onCopyAndOpen} disabled={!entry.positivePrompt.trim()}>
           {selectedPlatform ? <ExternalLink size={17} /> : <Copy size={17} />}
-          <span>{selectedPlatform ? `复制完整提示词并打开 ${selectedPlatform.name}` : '复制完整提示词'}</span>
+          <span>{selectedPlatform ? `复制并打开 ${selectedPlatform.name}` : '复制完整提示词'}</span>
         </button>
       </div>
     </section>

@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft,
   Expand,
   FileQuestion,
   Image as ImageIcon,
@@ -21,7 +20,6 @@ interface MediaStageProps {
   entry: Entry | null
   activeMediaId: string | null
   busy?: boolean
-  onBack: () => void
   onActiveMediaChange: (id: string) => void
   onImport: () => void
   onDropFiles: (files: File[]) => void
@@ -44,7 +42,6 @@ export function MediaStage({
   entry,
   activeMediaId,
   busy = false,
-  onBack,
   onActiveMediaChange,
   onImport,
   onDropFiles,
@@ -134,13 +131,8 @@ export function MediaStage({
     >
       <div className="panel-heading panel-heading--stage">
         <div>
-          <button type="button" className="button button--primary button--compact stage-back-button" onClick={onBack}>
-            <ArrowLeft size={15} />返回素材库
-          </button>
-          <div className="stage-heading__title">
-            <span className="panel-kicker">参考画面</span>
-            <strong>{activeMedia ? activeMedia.originalName : '媒体预览'}</strong>
-          </div>
+          <span className="panel-kicker">参考画面</span>
+          <strong>{activeMedia ? activeMedia.originalName : '媒体预览'}</strong>
         </div>
         <div className="panel-heading__actions">
           {activeMedia?.kind === 'image' && (

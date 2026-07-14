@@ -42,8 +42,8 @@ function isSafeExternalUrl(value: string): boolean {
 
 function createWindow(): BrowserWindow {
   const window = new BrowserWindow({
-    width: 1280,
-    height: 800,
+    width: 1000,
+    height: 680,
     minWidth: 1000,
     minHeight: 680,
     show: false,
