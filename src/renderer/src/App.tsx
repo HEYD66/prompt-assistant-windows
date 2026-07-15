@@ -10,12 +10,13 @@ import {
   type GalleryState,
   type LibraryQuery,
   type Platform,
+  type PromptTranslationField,
   type Settings,
   type Tag
 } from '../../shared/models'
 import { formatCompletePrompt } from '../../shared/prompt-format'
 import { gateway } from './api'
-import { ConfirmDialog, SettingsDialog } from './components/Dialogs'
+import { ConfirmDialog, ImagePromptDialog, SettingsDialog } from './components/Dialogs'
 import { CreateEntryDialog } from './components/CreateEntryDialog'
 import { DetailBar } from './components/DetailBar'
 import { EditorForm } from './components/EditorForm'
@@ -25,7 +26,7 @@ import { ToastRegion, type ToastItem } from './components/ToastRegion'
 import { TopBar } from './components/TopBar'
 import type { SaveStatus, WorkspaceView } from './ui-types'
 
-type SettingsTab = 'general' | 'categories' | 'platforms' | 'backup'
+type SettingsTab = 'general' | 'translation' | 'categories' | 'platforms' | 'backup'
 type GalleryDensity = GalleryState['density']
 
 interface CreateRequest {
@@ -79,7 +80,7 @@ export default function App(): React.JSX.Element {
   const [query, setQuery] = useState('')
   const [categoryId, setCategoryId] = useState<string | null>(null)
   const [activeTagId, setActiveTagId] = useState<string | null>(null)
-  const [kindFilter, setKindFilter] = useState<EntryKind | 'all'>('all')
+  const [kindFilter, setKindFilter] = useState<EntryKind | 'all'>('image')
   const [favoriteOnly, setFavoriteOnly] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
@@ -92,6 +93,9 @@ export default function App(): React.JSX.Element {
   const [createRequest, setCreateRequest] = useState<CreateRequest | null>(null)
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const [editSequence, setEditSequence] = useState(0)
+  const [translatingField, setTranslatingField] = useState<PromptTranslationField | null>(null)
+  const [recognizingMediaId, setRecognizingMediaId] = useState<string | null>(null)
+  const [imagePromptPreview, setImagePromptPreview] = useState<{ text: string; cached: boolean } | null>(null)
 
   const draftRef = useRef<Entry | null>(null)
   const editSequenceRef = useRef(0)
@@ -155,7 +159,11 @@ export default function App(): React.JSX.Element {
       setCategories(data.categories)
       setTags(data.tags)
       setPlatforms(data.platforms)
-      setSettings(data.settings)
+      const nextSettings = data.settings.translationModeVersion < 1
+        ? { ...data.settings, translationTargetLanguage: 'auto-zh-en', translationModeVersion: 1 }
+        : data.settings
+      setSettings(nextSettings)
+      if (nextSettings !== data.settings) void gateway.saveSettings(nextSettings).catch(() => undefined)
       initializedRef.current = true
       setSelectedId(null)
       setDraftEntry(null)
@@ -276,6 +284,7 @@ export default function App(): React.JSX.Element {
       })
       setEntries((current) => [entryToSummary(created), ...current])
       setTotalEntries((current) => current + 1)
+      setKindFilter(created.kind)
       setSelectedId(null)
       setDraftEntry(null)
       draftRef.current = null
@@ -353,7 +362,7 @@ export default function App(): React.JSX.Element {
     return () => window.removeEventListener('keydown', handleShortcut)
   }, [openCreateDialog, persistDraft, query])
 
-  const hasFilters = Boolean(query || categoryId || activeTagId || kindFilter !== 'all' || favoriteOnly)
+  const hasFilters = Boolean(query || categoryId || activeTagId || favoriteOnly)
 
   const clearFilters = (): void => {
     setQuery('')
@@ -401,6 +410,31 @@ export default function App(): React.JSX.Element {
       pushToast('success', '已创建副本')
     } catch (error) {
       pushToast('error', describeError(error))
+    }
+  }
+
+  const renameEntry = async (id: string, title: string): Promise<void> => {
+    const normalized = title.trim()
+    if (!normalized) throw new Error('素材名称不能为空')
+    try {
+      const currentDraft = draftRef.current?.id === id ? draftRef.current : null
+      const source = currentDraft ?? await gateway.getEntry(id)
+      if (!source) throw new Error('找不到这条素材')
+      const saved = await gateway.updateEntry({ ...source, title: normalized })
+      setEntries((current) => current.map((entry) => entry.id === id ? entryToSummary(saved) : entry))
+      if (currentDraft) {
+        const sequence = editSequenceRef.current + 1
+        editSequenceRef.current = sequence
+        setEditSequence(sequence)
+        draftRef.current = saved
+        setDraftEntry(saved)
+        dirtyRef.current = false
+        setSaveStatus('saved')
+      }
+      pushToast('success', '素材已重命名')
+    } catch (error) {
+      pushToast('error', describeError(error))
+      throw error
     }
   }
 
@@ -571,6 +605,7 @@ export default function App(): React.JSX.Element {
       const id = draftRef.current.id
       await gateway.removeMedia(id, mediaId)
       await refreshEntry(id)
+      pushToast('success', '当前媒体已删除')
     } catch (error) {
       pushToast('error', describeError(error))
     }
@@ -627,6 +662,85 @@ export default function App(): React.JSX.Element {
     setSettingsOpen(true)
   }
 
+  const translateField = async (field: PromptTranslationField): Promise<void> => {
+    const entry = draftRef.current
+    if (!entry || translatingField) return
+    const source = field === 'positivePrompt'
+      ? entry.positivePrompt
+      : field === 'negativePrompt'
+        ? entry.negativePrompt
+        : entry.videoParameters[field]
+    if (!source.trim()) return
+    if (!settings.translationApiBaseUrl.trim() || !settings.translationModel.trim()) {
+      pushToast('info', '请先配置翻译模型接口')
+      openSettings('translation')
+      return
+    }
+    setTranslatingField(field)
+    try {
+      const result = await gateway.translatePrompt(entry.id, source, field)
+      const current = draftRef.current
+      if (!current || current.id !== entry.id) {
+        pushToast('info', '已切换素材，译文未覆盖当前内容')
+        return
+      }
+      const currentSource = field === 'positivePrompt'
+        ? current.positivePrompt
+        : field === 'negativePrompt'
+          ? current.negativePrompt
+          : current.videoParameters[field]
+      if (currentSource !== source) {
+        pushToast('info', '翻译期间原文已修改，译文未覆盖')
+        return
+      }
+      if (field === 'positivePrompt') patchDraft({ positivePrompt: result.text })
+      else if (field === 'negativePrompt') patchDraft({ negativePrompt: result.text })
+      else patchDraft({ videoParameters: { ...current.videoParameters, [field]: result.text } })
+      pushToast('success', result.cached ? '已显示本地缓存译文' : '中英翻译完成')
+    } catch (error) {
+      pushToast('error', describeError(error))
+    } finally {
+      setTranslatingField(null)
+    }
+  }
+
+  const recognizeImage = async (mediaId: string): Promise<void> => {
+    const entry = draftRef.current
+    if (!entry || recognizingMediaId) return
+    if (!settings.translationApiBaseUrl.trim() || !settings.imageRecognitionModel.trim()) {
+      pushToast('info', '请先配置识图模型接口')
+      openSettings('translation')
+      return
+    }
+    setRecognizingMediaId(mediaId)
+    try {
+      const result = await gateway.recognizeImage(entry.id, mediaId)
+      if (draftRef.current?.id !== entry.id) {
+        pushToast('info', '已切换素材，识图结果未应用')
+        return
+      }
+      setImagePromptPreview(result)
+      if (result.cached) pushToast('success', '已读取本地识图结果')
+    } catch (error) {
+      pushToast('error', describeError(error))
+    } finally {
+      setRecognizingMediaId(null)
+    }
+  }
+
+  const applyImagePrompt = (mode: 'replace' | 'append'): void => {
+    const current = draftRef.current
+    const result = imagePromptPreview?.text.trim()
+    if (!current || !result) return
+    const existing = current.positivePrompt.trim()
+    const positivePrompt = mode === 'append' && existing && !existing.includes(result)
+      ? `${existing}\n\n${result}`
+      : result
+    patchDraft({ positivePrompt })
+    setImagePromptPreview(null)
+    pushToast('success', mode === 'append' && existing ? '识图提示词已追加' : '识图提示词已填入')
+  }
+
   const saveSettings = async (value: { settings: Settings; categories: Category[]; platforms: Platform[] }): Promise<void> => {
     try {
       const [nextSettings, nextCategories, nextPlatforms] = await Promise.all([
@@ -668,14 +782,28 @@ export default function App(): React.JSX.Element {
     changeView('editor')
   }
 
-  const copyPositive = async (): Promise<void> => {
-    if (!draftRef.current?.positivePrompt.trim()) return
+  const copyPromptField = async (field: 'positivePrompt' | 'negativePrompt'): Promise<void> => {
+    const value = draftRef.current?.[field].trim()
+    if (!value) return
     try {
-      await gateway.copyText(draftRef.current.positivePrompt)
-      pushToast('success', '正向提示词已复制')
+      await gateway.copyText(value)
+      pushToast('success', field === 'positivePrompt' ? '正向提示词已复制' : '负向提示词已复制')
     } catch (error) {
       pushToast('error', describeError(error))
     }
+  }
+
+  const copyMedia = async (mediaId: string): Promise<void> => {
+    try {
+      await gateway.copyMedia(mediaId)
+      pushToast('success', '媒体已复制，可直接粘贴')
+    } catch (error) {
+      pushToast('error', describeError(error))
+    }
+  }
+
+  const dragMedia = (mediaId: string): void => {
+    gateway.startMediaDrag(mediaId)
   }
 
   const copyAndOpen = async (): Promise<void> => {
@@ -703,7 +831,10 @@ export default function App(): React.JSX.Element {
         onCategoryChange={setCategoryId}
         onKindChange={setKindFilter}
         onFavoriteChange={setFavoriteOnly}
-        onOpenLibrary={() => changeView('gallery')}
+        onOpenLibrary={(kind) => {
+          setKindFilter(kind)
+          changeView('gallery')
+        }}
         onNew={openCreateDialog}
         onImport={() => void openImportDialog()}
         onOpenSettings={() => openSettings()}
@@ -729,12 +860,16 @@ export default function App(): React.JSX.Element {
           categories={categories}
           tags={tags}
           activeTagId={activeTagId}
+          libraryKind={kindFilter}
           hasFilters={hasFilters}
           onDensityChange={changeDensity}
           onTagChange={setActiveTagId}
           onOpen={(id) => void openGalleryEntry(id)}
           onToggleFavorite={(entry) => void toggleFavorite(entry)}
+          onCopyMedia={(mediaId) => void copyMedia(mediaId)}
+          onDragMedia={dragMedia}
           onDuplicate={(id) => void duplicateEntry(id)}
+          onRename={renameEntry}
           onDelete={requestDelete}
           onBulkCategoryChange={bulkChangeCategory}
           onBulkTagAdd={bulkAddTag}
@@ -767,6 +902,10 @@ export default function App(): React.JSX.Element {
                 onReorder={(ids) => void reorderMedia(ids)}
                 onMetadata={(id, metadata) => void updateMediaMetadata(id, metadata)}
                 onThumbnail={(id, bytes) => void saveThumbnail(id, bytes)}
+                onCopyMedia={(id) => void copyMedia(id)}
+                onDragMedia={dragMedia}
+                recognizingMediaId={recognizingMediaId}
+                onRecognizeImage={(id) => void recognizeImage(id)}
                 onRetry={() => selectedId && void refreshEntry(selectedId)}
               />
             </div>
@@ -776,7 +915,9 @@ export default function App(): React.JSX.Element {
               platforms={platforms}
               onPatch={patchDraft}
               onCopyAndOpen={() => void copyAndOpen()}
-              onCopyPositive={() => void copyPositive()}
+              onCopyPromptField={(field) => void copyPromptField(field)}
+              translationBusy={translatingField}
+              onTranslate={(field) => void translateField(field)}
               onDuplicate={() => selectedId && void duplicateEntry(selectedId)}
               onExport={() => selectedId && void gateway.exportEntry(selectedId).then((path) => path && pushToast('success', '条目已导出')).catch((error) => pushToast('error', describeError(error)))}
               onDelete={() => selectedId && requestDelete(selectedId)}
@@ -807,6 +948,7 @@ export default function App(): React.JSX.Element {
         categories={categories}
         platforms={platforms}
         onClose={() => setSettingsOpen(false)}
+        onListTranslationModels={(input) => gateway.listTranslationModels(input)}
         onSave={saveSettings}
         onBackup={async () => {
           try { const path = await gateway.createBackup(); if (path) pushToast('success', '完整备份已创建') } catch (error) { pushToast('error', describeError(error)); throw error }
@@ -827,6 +969,14 @@ export default function App(): React.JSX.Element {
         destructive
         onClose={() => setDeleteTargetIds([])}
         onConfirm={() => void deleteEntries(deleteTargetIds)}
+      />
+      <ImagePromptDialog
+        open={imagePromptPreview !== null}
+        text={imagePromptPreview?.text ?? ''}
+        cached={imagePromptPreview?.cached ?? false}
+        hasExistingPrompt={Boolean(draftEntry?.positivePrompt.trim())}
+        onClose={() => setImagePromptPreview(null)}
+        onApply={applyImagePrompt}
       />
       <ToastRegion toasts={toasts} onDismiss={(id) => setToasts((current) => current.filter((toast) => toast.id !== id))} />
     </div>

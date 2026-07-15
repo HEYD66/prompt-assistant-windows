@@ -3,19 +3,24 @@ import {
   ArchiveRestore,
   DatabaseBackup,
   FolderCog,
+  Eye,
+  EyeOff,
   Layers3,
+  Languages,
   Link2,
   Moon,
   Plus,
+  RefreshCw,
+  ScanSearch,
   Settings2,
   Sun,
   Trash2,
   X
 } from 'lucide-react'
-import type { Category, Platform, Settings } from '../../../shared/models'
+import type { Category, ModelCatalog, Platform, Settings } from '../../../shared/models'
 import { IconButton } from './IconButton'
 
-type SettingsTab = 'general' | 'categories' | 'platforms' | 'backup'
+type SettingsTab = 'general' | 'translation' | 'categories' | 'platforms' | 'backup'
 
 interface SettingsDialogProps {
   open: boolean
@@ -25,6 +30,7 @@ interface SettingsDialogProps {
   platforms: Platform[]
   onClose: () => void
   onSave: (value: { settings: Settings; categories: Category[]; platforms: Platform[] }) => Promise<void>
+  onListTranslationModels: (input: { apiBaseUrl: string; apiKey: string }) => Promise<ModelCatalog>
   onBackup: () => Promise<void>
   onRestore: () => Promise<void>
 }
@@ -43,6 +49,7 @@ export function SettingsDialog({
   platforms,
   onClose,
   onSave,
+  onListTranslationModels,
   onBackup,
   onRestore
 }: SettingsDialogProps): React.JSX.Element | null {
@@ -52,6 +59,10 @@ export function SettingsDialog({
   const [draftPlatforms, setDraftPlatforms] = useState(platforms)
   const [saving, setSaving] = useState(false)
   const [working, setWorking] = useState<'backup' | 'restore' | null>(null)
+  const [showApiKey, setShowApiKey] = useState(false)
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalog>({ all: [], text: [], vision: [] })
+  const [modelsLoading, setModelsLoading] = useState(false)
+  const [modelsError, setModelsError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -59,6 +70,9 @@ export function SettingsDialog({
     setDraftSettings(settings)
     setDraftCategories(categories)
     setDraftPlatforms(platforms)
+    setShowApiKey(false)
+    setModelCatalog({ all: [], text: [], vision: [] })
+    setModelsError(null)
   }, [categories, initialTab, open, platforms, settings])
 
   useEffect(() => {
@@ -69,6 +83,38 @@ export function SettingsDialog({
     window.addEventListener('keydown', closeOnEscape)
     return () => window.removeEventListener('keydown', closeOnEscape)
   }, [onClose, open])
+
+  useEffect(() => {
+    if (!open || tab !== 'translation') return
+    const apiBaseUrl = draftSettings.translationApiBaseUrl.trim()
+    const apiKey = draftSettings.translationApiKey.trim()
+    if (!apiBaseUrl || !apiKey) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      setModelsLoading(true)
+      setModelsError(null)
+      void onListTranslationModels({ apiBaseUrl, apiKey })
+        .then((models) => {
+          if (cancelled) return
+          setModelCatalog(models)
+          setDraftSettings((current) => ({
+            ...current,
+            translationModel: models.text.includes(current.translationModel) ? current.translationModel : models.text[0] || current.translationModel,
+            imageRecognitionModel: models.vision.includes(current.imageRecognitionModel) ? current.imageRecognitionModel : models.vision[0] || current.imageRecognitionModel
+          }))
+        })
+        .catch((error: unknown) => {
+          if (!cancelled) setModelsError(error instanceof Error ? error.message : '获取模型失败')
+        })
+        .finally(() => {
+          if (!cancelled) setModelsLoading(false)
+        })
+    }, 650)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [draftSettings.translationApiBaseUrl, draftSettings.translationApiKey, onListTranslationModels, open, tab])
 
   if (!open) return null
 
@@ -92,6 +138,27 @@ export function SettingsDialog({
     }
   }
 
+  const loadTranslationModels = async (): Promise<void> => {
+    setModelsLoading(true)
+    setModelsError(null)
+    try {
+      const models = await onListTranslationModels({
+        apiBaseUrl: draftSettings.translationApiBaseUrl,
+        apiKey: draftSettings.translationApiKey
+      })
+      setModelCatalog(models)
+      setDraftSettings((current) => ({
+        ...current,
+        translationModel: models.text.includes(current.translationModel) ? current.translationModel : models.text[0] || current.translationModel,
+        imageRecognitionModel: models.vision.includes(current.imageRecognitionModel) ? current.imageRecognitionModel : models.vision[0] || current.imageRecognitionModel
+      }))
+    } catch (error) {
+      setModelsError(error instanceof Error ? error.message : '获取模型失败')
+    } finally {
+      setModelsLoading(false)
+    }
+  }
+
   return (
     <div className="dialog-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
       <section className="dialog settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
@@ -102,7 +169,8 @@ export function SettingsDialog({
         <div className="settings-layout">
           <nav className="settings-nav" aria-label="设置分类">
             <button type="button" className={tab === 'general' ? 'is-active' : ''} onClick={() => setTab('general')}><Settings2 size={16} />常规</button>
-              <button type="button" className={tab === 'categories' ? 'is-active' : ''} onClick={() => setTab('categories')}><Layers3 size={16} />主分类</button>
+            <button type="button" className={tab === 'translation' ? 'is-active' : ''} onClick={() => setTab('translation')}><Languages size={16} />模型接口</button>
+            <button type="button" className={tab === 'categories' ? 'is-active' : ''} onClick={() => setTab('categories')}><Layers3 size={16} />主分类</button>
             <button type="button" className={tab === 'platforms' ? 'is-active' : ''} onClick={() => setTab('platforms')}><Link2 size={16} />平台</button>
             <button type="button" className={tab === 'backup' ? 'is-active' : ''} onClick={() => setTab('backup')}><FolderCog size={16} />备份</button>
           </nav>
@@ -150,6 +218,96 @@ export function SettingsDialog({
                       <IconButton label="删除分类" variant="danger" onClick={() => setDraftCategories(draftCategories.filter((item) => item.id !== category.id))}><Trash2 size={16} /></IconButton>
                     </div>
                   ))}
+                </div>
+              </div>
+            )}
+
+            {tab === 'translation' && (
+              <div className="settings-section">
+                <div className="settings-section__heading">
+                  <h3>翻译与识图模型</h3>
+                  <p>支持 OpenAI Chat Completions 兼容接口，文本翻译和图片识别分别选择模型。</p>
+                </div>
+                <div className="translation-settings-grid">
+                  <label className="settings-field settings-field--wide">
+                    <span>接口地址</span>
+                    <input
+                      type="url"
+                      value={draftSettings.translationApiBaseUrl}
+                      aria-label="翻译接口地址"
+                      placeholder="https://api.openai.com/v1"
+                      onChange={(event) => setDraftSettings({ ...draftSettings, translationApiBaseUrl: event.target.value })}
+                    />
+                    <small>可填写服务根地址，或完整的 /chat/completions 地址。</small>
+                  </label>
+                  <label className="settings-field settings-field--wide">
+                    <span>API Key</span>
+                    <div className="secret-input">
+                      <input
+                        type={showApiKey ? 'text' : 'password'}
+                        value={draftSettings.translationApiKey}
+                        aria-label="翻译 API Key"
+                        autoComplete="off"
+                        placeholder="sk-..."
+                        onChange={(event) => setDraftSettings({ ...draftSettings, translationApiKey: event.target.value })}
+                      />
+                      <IconButton label={showApiKey ? '隐藏 API Key' : '显示 API Key'} onClick={() => setShowApiKey((value) => !value)}>
+                        {showApiKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                      </IconButton>
+                    </div>
+                    <small>密钥保存在本地资料库中，并会包含在完整备份内。</small>
+                  </label>
+                  <div className="settings-field">
+                    <span>翻译模型（文本）</span>
+                    <div className="model-input-row">
+                      <select
+                        value={draftSettings.translationModel}
+                        aria-label="翻译模型名称"
+                        onChange={(event) => setDraftSettings({ ...draftSettings, translationModel: event.target.value })}
+                      >
+                        {draftSettings.translationModel && !modelCatalog.text.includes(draftSettings.translationModel) && <option value={draftSettings.translationModel}>{draftSettings.translationModel}（当前）</option>}
+                        {!modelCatalog.text.length && !draftSettings.translationModel && <option value="">暂无文本模型</option>}
+                        {modelCatalog.text.map((model) => <option value={model} key={model}>{model}</option>)}
+                      </select>
+                      <IconButton label="重新获取模型" disabled={modelsLoading || !draftSettings.translationApiBaseUrl.trim()} onClick={() => void loadTranslationModels()}>
+                        <RefreshCw size={15} className={modelsLoading ? 'spin' : ''} />
+                      </IconButton>
+                    </div>
+                    <small className={modelsError ? 'model-status model-status--error' : 'model-status'}>
+                      {modelsLoading ? '正在从服务端获取模型…' : modelsError ?? (modelCatalog.all.length ? `共 ${modelCatalog.all.length} 个，文本可用 ${modelCatalog.text.length} 个` : '填写接口与密钥后自动获取模型。')}
+                    </small>
+                  </div>
+                  <label className="settings-field">
+                    <span>识图模型（图片）</span>
+                    <select
+                      value={draftSettings.imageRecognitionModel}
+                      aria-label="识图模型名称"
+                      onChange={(event) => setDraftSettings({ ...draftSettings, imageRecognitionModel: event.target.value })}
+                    >
+                      {draftSettings.imageRecognitionModel && !modelCatalog.vision.includes(draftSettings.imageRecognitionModel) && <option value={draftSettings.imageRecognitionModel}>{draftSettings.imageRecognitionModel}（当前）</option>}
+                      {!modelCatalog.vision.length && !draftSettings.imageRecognitionModel && <option value="">暂无识图模型</option>}
+                      {modelCatalog.vision.map((model) => <option value={model} key={model}>{model}</option>)}
+                    </select>
+                    <small>{modelCatalog.all.length ? `识别到 ${modelCatalog.vision.length} 个支持图片输入的模型` : '获取模型后仅展示支持图片输入的模型。'}</small>
+                  </label>
+                  <label className="settings-field">
+                    <span>翻译方式</span>
+                    <select
+                      value={draftSettings.translationTargetLanguage}
+                      aria-label="翻译目标语言"
+                      onChange={(event) => setDraftSettings({ ...draftSettings, translationTargetLanguage: event.target.value })}
+                    >
+                      <option value="auto-zh-en">自动中英互译</option>
+                      <option value="English">英语</option>
+                      <option value="Simplified Chinese">简体中文</option>
+                      <option value="Japanese">日语</option>
+                      <option value="Korean">韩语</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="translation-privacy-note">
+                  <Languages size={17} />
+                  <span>译文和识图结果会缓存在本地；原文或图片、模型未变化时，再次使用不会请求服务端。</span>
                 </div>
               </div>
             )}
@@ -215,6 +373,39 @@ export function ConfirmDialog({ open, title, description, confirmLabel = '确定
         <header className="dialog__header"><div><span className="panel-kicker">请确认</span><h2 id="confirm-title">{title}</h2></div><IconButton label="关闭" onClick={onClose}><X size={18} /></IconButton></header>
         <p id="confirm-description">{description}</p>
         <footer className="dialog__footer"><button type="button" className="button button--quiet" onClick={onClose}>取消</button><button type="button" className={`button ${destructive ? 'button--danger' : 'button--primary'}`} onClick={onConfirm}>{confirmLabel}</button></footer>
+      </section>
+    </div>
+  )
+}
+
+interface ImagePromptDialogProps {
+  open: boolean
+  text: string
+  cached: boolean
+  hasExistingPrompt: boolean
+  onClose: () => void
+  onApply: (mode: 'replace' | 'append') => void
+}
+
+export function ImagePromptDialog({ open, text, cached, hasExistingPrompt, onClose, onApply }: ImagePromptDialogProps): React.JSX.Element | null {
+  if (!open) return null
+  return (
+    <div className="dialog-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <section className="dialog image-prompt-dialog" role="dialog" aria-modal="true" aria-labelledby="image-prompt-title">
+        <header className="dialog__header">
+          <div><span className="panel-kicker">{cached ? '本地缓存' : '识图完成'}</span><h2 id="image-prompt-title">图像反推提示词</h2></div>
+          <IconButton label="关闭识图结果" onClick={onClose}><X size={18} /></IconButton>
+        </header>
+        <div className="image-prompt-dialog__body">
+          <div className="image-prompt-dialog__label"><ScanSearch size={16} /><span>识别结果</span></div>
+          <textarea value={text} readOnly rows={10} aria-label="图像反推结果" />
+          <small>{cached ? '图片和模型未变化，本次未请求服务端。' : '结果已缓存在本地，下次可直接读取。'}</small>
+        </div>
+        <footer className="dialog__footer">
+          <button type="button" className="button button--quiet" onClick={onClose}>取消</button>
+          {hasExistingPrompt && <button type="button" className="button button--quiet" onClick={() => onApply('append')}>追加到正向提示词</button>}
+          <button type="button" className="button button--primary" onClick={() => onApply('replace')}>{hasExistingPrompt ? '覆盖正向提示词' : '填入正向提示词'}</button>
+        </footer>
       </section>
     </div>
   )

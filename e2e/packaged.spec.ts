@@ -30,7 +30,7 @@ test('packaged application starts from a Chinese path and creates portable data'
       expect(swatch.color).toBe('rgb(242, 244, 247)')
       expect(swatch.background).toBe('rgb(29, 33, 41)')
     }
-    await expect(page.getByRole('tab', { name: '全部素材' })).toBeVisible()
+    await expect(page.getByRole('tab', { name: '全部图片' })).toBeVisible()
     expect(existsSync(resolve(portableRoot, '提示词小助手数据/library.sqlite'))).toBe(true)
   } finally {
     await application.close()

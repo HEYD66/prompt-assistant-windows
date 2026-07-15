@@ -87,6 +87,15 @@ describe('LibraryDatabase', () => {
     expect(database.listEntries({ uncategorized: true }).items.map((entry) => entry.title)).toEqual(['无分类'])
   })
 
+  it('reuses translations only when the entry field and source text match', () => {
+    const entry = database.createEntry({ title: '翻译缓存', positivePrompt: '雨夜街道' })
+    expect(database.getCachedTranslation(entry.id, 'positivePrompt', '雨夜街道', 'auto-zh-en')).toBeNull()
+    database.cacheTranslation(entry.id, 'positivePrompt', '雨夜街道', 'auto-zh-en', 'rainy street at night', 'text-model')
+    expect(database.getCachedTranslation(entry.id, 'positivePrompt', '雨夜街道', 'auto-zh-en')).toBe('rainy street at night')
+    expect(database.getCachedTranslation(entry.id, 'positivePrompt', '雨夜街道，霓虹灯', 'auto-zh-en')).toBeNull()
+    expect(database.getCachedTranslation(entry.id, 'negativePrompt', '雨夜街道', 'auto-zh-en')).toBeNull()
+  })
+
   it('searches 10,000 prompt records within the desktop target', () => {
     database.close()
     const raw = new DatabaseSync(paths.database)

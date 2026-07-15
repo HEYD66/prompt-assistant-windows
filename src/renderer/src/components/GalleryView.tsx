@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Grid2X2,
   Heart,
@@ -8,13 +10,14 @@ import {
   LayoutGrid,
   Maximize,
   MoreHorizontal,
+  Pencil,
   Play,
   SearchX,
   Tags,
   Trash2,
   Video
 } from 'lucide-react'
-import type { Category, EntrySummary, GalleryState, Tag } from '../../../shared/models'
+import type { Category, EntryKind, EntrySummary, GalleryState, Tag } from '../../../shared/models'
 import { IconButton } from './IconButton'
 
 type GalleryDensity = GalleryState['density']
@@ -29,12 +32,16 @@ interface GalleryViewProps {
   categories: Category[]
   tags: Tag[]
   activeTagId: string | null
+  libraryKind: EntryKind | 'all'
   hasFilters: boolean
   onDensityChange: (density: GalleryDensity) => void
   onTagChange: (tagId: string | null) => void
   onOpen: (id: string) => void
   onToggleFavorite: (entry: EntrySummary) => void
+  onCopyMedia: (mediaId: string) => void
+  onDragMedia: (mediaId: string) => void
   onDuplicate: (id: string) => void
+  onRename: (id: string, title: string) => Promise<void>
   onDelete: (id: string) => void
   onBulkCategoryChange: (ids: string[], categoryId: string | null) => Promise<void>
   onBulkTagAdd: (ids: string[], tagName: string) => Promise<void>
@@ -59,12 +66,16 @@ export function GalleryView({
   categories,
   tags,
   activeTagId,
+  libraryKind,
   hasFilters,
   onDensityChange,
   onTagChange,
   onOpen,
   onToggleFavorite,
+  onCopyMedia,
+  onDragMedia,
   onDuplicate,
+  onRename,
   onDelete,
   onBulkCategoryChange,
   onBulkTagAdd,
@@ -74,11 +85,52 @@ export function GalleryView({
   onNew
 }: GalleryViewProps): React.JSX.Element {
   const gridRef = useRef<HTMLDivElement>(null)
+  const tagbarRef = useRef<HTMLElement>(null)
+  const [canScrollTagsLeft, setCanScrollTagsLeft] = useState(false)
+  const [canScrollTagsRight, setCanScrollTagsRight] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number } | null>(null)
   const [selectionMode, setSelectionMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [lastSelectedIndex, setLastSelectedIndex] = useState<number | null>(null)
   const [bulkWorking, setBulkWorking] = useState(false)
+  const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null)
+  const renameCancelledRef = useRef(false)
+
+  const updateTagScrollState = (): void => {
+    const tagbar = tagbarRef.current
+    if (!tagbar) return
+    setCanScrollTagsLeft(tagbar.scrollLeft > 1)
+    setCanScrollTagsRight(tagbar.scrollLeft + tagbar.clientWidth < tagbar.scrollWidth - 1)
+  }
+
+  useEffect(() => {
+    const tagbar = tagbarRef.current
+    if (!tagbar || selectionMode) return
+    const frame = window.requestAnimationFrame(updateTagScrollState)
+    const observer = new ResizeObserver(updateTagScrollState)
+    observer.observe(tagbar)
+    window.addEventListener('resize', updateTagScrollState)
+    return () => {
+      window.cancelAnimationFrame(frame)
+      observer.disconnect()
+      window.removeEventListener('resize', updateTagScrollState)
+    }
+  }, [libraryKind, selectionMode, tags])
+
+  useEffect(() => {
+    const tagbar = tagbarRef.current
+    if (!tagbar || selectionMode) return
+    const selectedTab = tagbar.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+    selectedTab?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    const frame = window.requestAnimationFrame(updateTagScrollState)
+    return () => window.cancelAnimationFrame(frame)
+  }, [activeTagId, selectionMode])
+
+  const scrollTags = (direction: -1 | 1): void => {
+    const tagbar = tagbarRef.current
+    if (!tagbar) return
+    tagbar.scrollBy({ left: direction * Math.max(180, tagbar.clientWidth * 0.6), behavior: 'smooth' })
+  }
   useEffect(() => {
     if (!contextMenu) return
     const dismiss = (): void => setContextMenu(null)
@@ -142,6 +194,25 @@ export function GalleryView({
       // The app-level handler reports the actionable error in a toast.
     } finally {
       setBulkWorking(false)
+    }
+  }
+
+  const commitRename = async (): Promise<void> => {
+    if (!renaming || renameCancelledRef.current) {
+      renameCancelledRef.current = false
+      return
+    }
+    const entry = entries.find((candidate) => candidate.id === renaming.id)
+    const title = renaming.value.trim()
+    if (!title || title === entry?.title) {
+      setRenaming(null)
+      return
+    }
+    try {
+      await onRename(renaming.id, title)
+      setRenaming(null)
+    } catch {
+      // The app-level handler reports the error and keeps the input available.
     }
   }
 
@@ -228,23 +299,55 @@ export function GalleryView({
         ) : (
           <>
             <div className="gallery-tagbar__label"><Tags size={15} /><span>内容标签</span></div>
-            <nav className="gallery-tagbar" role="tablist" aria-label="按标签筛选素材">
-              <button type="button" role="tab" aria-selected={activeTagId === null} className={activeTagId === null ? 'is-active' : ''} onClick={() => onTagChange(null)}>全部素材</button>
-              {tags.map((tag) => (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTagId === tag.id}
-                  className={activeTagId === tag.id ? 'is-active' : ''}
-                  key={tag.id}
-                  title={tag.name}
-                  onClick={() => onTagChange(tag.id)}
-                >
-                  #{tag.name}
+            <div className="gallery-tagbar-shell">
+              <IconButton
+                className={`gallery-tagbar__scroll ${canScrollTagsLeft ? 'is-visible' : ''}`}
+                label="向左查看更多标签"
+                disabled={!canScrollTagsLeft}
+                onClick={() => scrollTags(-1)}
+              >
+                <ChevronLeft size={15} />
+              </IconButton>
+              <nav
+                className="gallery-tagbar"
+                ref={tagbarRef}
+                role="tablist"
+                aria-label="按标签筛选素材"
+                onScroll={updateTagScrollState}
+                onWheel={(event) => {
+                  const tagbar = event.currentTarget
+                  if (tagbar.scrollWidth <= tagbar.clientWidth || event.deltaY === 0) return
+                  event.preventDefault()
+                  tagbar.scrollLeft += event.deltaY
+                }}
+              >
+                <button type="button" role="tab" aria-selected={activeTagId === null} className={activeTagId === null ? 'is-active' : ''} onClick={() => onTagChange(null)}>
+                  {libraryKind === 'image' ? '全部图片' : libraryKind === 'video' ? '全部视频' : '全部素材'}
                 </button>
-              ))}
-              {tags.length === 0 && <span className="gallery-tagbar__empty">创建素材时添加标签后会显示在这里</span>}
-            </nav>
+                {tags.map((tag) => (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTagId === tag.id}
+                    className={activeTagId === tag.id ? 'is-active' : ''}
+                    key={tag.id}
+                    title={tag.name}
+                    onClick={() => onTagChange(tag.id)}
+                  >
+                    #{tag.name}
+                  </button>
+                ))}
+                {tags.length === 0 && <span className="gallery-tagbar__empty">创建素材时添加标签后会显示在这里</span>}
+              </nav>
+              <IconButton
+                className={`gallery-tagbar__scroll ${canScrollTagsRight ? 'is-visible' : ''}`}
+                label="向右查看更多标签"
+                disabled={!canScrollTagsRight}
+                onClick={() => scrollTags(1)}
+              >
+                <ChevronRight size={15} />
+              </IconButton>
+            </div>
             <button type="button" className="button button--quiet button--compact gallery-select-mode" onClick={() => setSelectionMode(true)}>
               <Check size={14} /><span>选择</span>
             </button>
@@ -264,7 +367,7 @@ export function GalleryView({
       ) : entries.length === 0 ? (
         <div className="gallery-empty">
           <div className="gallery-empty__icon"><SearchX size={29} /></div>
-          <strong>{hasFilters ? '没有匹配的封面' : '还没有可展示的内容'}</strong>
+          <strong>{hasFilters ? '没有匹配的封面' : libraryKind === 'image' ? '图片库还没有内容' : libraryKind === 'video' ? '视频库还没有内容' : '还没有可展示的内容'}</strong>
           <p>{hasFilters ? '调整搜索或筛选条件后再试' : '新建提示词或导入媒体后，会在这里形成你的视觉资料库'}</p>
           <button type="button" className="button button--primary" onClick={hasFilters ? onClearFilters : onNew}>
             {hasFilters ? '清除筛选' : '新建提示词'}
@@ -302,7 +405,7 @@ export function GalleryView({
                   setContextMenu({
                     id: entry.id,
                     x: Math.min(event.clientX, window.innerWidth - 160),
-                    y: Math.min(event.clientY, window.innerHeight - 110)
+                    y: Math.min(event.clientY, window.innerHeight - 140)
                   })
                 }}
               >
@@ -320,7 +423,19 @@ export function GalleryView({
                     {selected && <Check size={14} strokeWidth={2.6} />}
                   </button>
                 )}
-                <div className={`gallery-card__media gallery-card__media--${entry.kind}`}>
+                <div
+                  className={`gallery-card__media gallery-card__media--${entry.kind} ${cover ? 'is-draggable' : ''}`}
+                  draggable={Boolean(cover) && !selectionMode}
+                  title={cover && !selectionMode ? '拖动可将原始媒体放到其他位置' : undefined}
+                  onDragStart={(event) => {
+                    if (!cover || selectionMode) {
+                      event.preventDefault()
+                      return
+                    }
+                    event.preventDefault()
+                    onDragMedia(cover.id)
+                  }}
+                >
                   {cover ? (
                     cover.thumbnailUrl || cover.kind === 'image' ? (
                       <img src={cover.thumbnailUrl || cover.mediaUrl} alt="" loading="lazy" />
@@ -351,9 +466,40 @@ export function GalleryView({
                   >
                     <Heart size={16} fill={entry.favorite ? 'currentColor' : 'none'} />
                   </IconButton>}
+                  {cover && !selectionMode && (
+                    <IconButton
+                      label={`复制 ${entry.title || '未命名素材'} 的媒体`}
+                      className="gallery-card__copy"
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        onCopyMedia(cover.id)
+                      }}
+                    >
+                      <Copy size={15} />
+                    </IconButton>
+                  )}
                 </div>
                 <div className="gallery-card__body">
-                  <strong>{entry.title || '未命名提示词'}</strong>
+                  {renaming?.id === entry.id ? (
+                    <input
+                      className="gallery-card__rename-input"
+                      value={renaming.value}
+                      aria-label={`重命名 ${entry.title || '未命名素材'}`}
+                      autoFocus
+                      onFocus={(event) => event.currentTarget.select()}
+                      onClick={(event) => event.stopPropagation()}
+                      onChange={(event) => setRenaming({ id: entry.id, value: event.target.value })}
+                      onBlur={() => void commitRename()}
+                      onKeyDown={(event) => {
+                        event.stopPropagation()
+                        if (event.key === 'Enter') event.currentTarget.blur()
+                        if (event.key === 'Escape') {
+                          renameCancelledRef.current = true
+                          setRenaming(null)
+                        }
+                      }}
+                    />
+                  ) : <strong>{entry.title || '未命名提示词'}</strong>}
                   <div className="gallery-card__meta">
                     <span>{category?.name ?? '未设置主分类'}</span>
                     <span>{entry.mediaCount ? `${entry.mediaCount} 项媒体` : '暂无媒体'}</span>
@@ -373,7 +519,7 @@ export function GalleryView({
                     setContextMenu({
                       id: entry.id,
                       x: Math.max(8, Math.min(bounds.right - 148, window.innerWidth - 156)),
-                      y: Math.max(8, Math.min(bounds.bottom + 4, window.innerHeight - 116))
+                    y: Math.max(8, Math.min(bounds.bottom + 4, window.innerHeight - 150))
                     })
                   }}
                 >
@@ -390,6 +536,14 @@ export function GalleryView({
       {contextMenu && (
         <div className="context-menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={(event) => event.stopPropagation()}>
           <button type="button" onClick={() => { const id = contextMenu.id; setContextMenu(null); onOpen(id) }}><LayoutGrid size={14} />打开详情</button>
+          <button type="button" onClick={() => {
+            const entry = entries.find((candidate) => candidate.id === contextMenu.id)
+            setContextMenu(null)
+            if (entry) {
+              renameCancelledRef.current = false
+              setRenaming({ id: entry.id, value: entry.title })
+            }
+          }}><Pencil size={14} />重命名</button>
           <button type="button" onClick={() => { const id = contextMenu.id; setContextMenu(null); onDuplicate(id) }}><Copy size={14} />复制副本</button>
           <button type="button" className="danger-action" onClick={() => { const id = contextMenu.id; setContextMenu(null); onDelete(id) }}><Trash2 size={14} />删除</button>
         </div>

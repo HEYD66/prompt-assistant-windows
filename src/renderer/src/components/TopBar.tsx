@@ -3,7 +3,7 @@ import {
   ChevronDown,
   Heart,
   ImagePlus,
-  LibraryBig,
+  Images,
   Maximize2,
   Menu,
   Minus,
@@ -14,6 +14,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Video,
   X
 } from 'lucide-react'
 import type { Category, EntryKind, ThemeMode } from '../../../shared/models'
@@ -31,7 +32,7 @@ interface TopBarProps {
   onCategoryChange: (categoryId: string | null) => void
   onKindChange: (kind: EntryKind | 'all') => void
   onFavoriteChange: (value: boolean) => void
-  onOpenLibrary: () => void
+  onOpenLibrary: (kind: EntryKind) => void
   onNew: () => void
   onImport: () => void
   onOpenSettings: () => void
@@ -72,15 +73,28 @@ export function TopBar({
         </div>
       </div>
 
-      <button
-        type="button"
-        className={`topbar__library-button no-drag ${libraryActive ? 'is-active' : ''}`}
-        onClick={onOpenLibrary}
-        aria-current={libraryActive ? 'page' : undefined}
-      >
-        <LibraryBig size={16} />
-        <span>素材库</span>
-      </button>
+      <nav className="topbar__library-switch no-drag" aria-label="素材库切换">
+        <button
+          type="button"
+          className={`topbar__library-button ${libraryActive && kind === 'image' ? 'is-active' : ''}`}
+          onClick={() => onOpenLibrary('image')}
+          aria-current={libraryActive && kind === 'image' ? 'page' : undefined}
+          title="图片库"
+        >
+          <Images size={16} />
+          <span>图片库</span>
+        </button>
+        <button
+          type="button"
+          className={`topbar__library-button ${libraryActive && kind === 'video' ? 'is-active' : ''}`}
+          onClick={() => onOpenLibrary('video')}
+          aria-current={libraryActive && kind === 'video' ? 'page' : undefined}
+          title="视频库"
+        >
+          <Video size={16} />
+          <span>视频库</span>
+        </button>
+      </nav>
 
       <div className="topbar__workspace no-drag">
         <button type="button" className="button button--primary button--compact" aria-label="新建" title="新建素材" onClick={onNew}>
@@ -119,8 +133,8 @@ export function TopBar({
             onChange={(event) => onCategoryChange(event.target.value || null)}
             aria-label="按主分类筛选"
           >
-            <option value="">全部主分类</option>
-            <option value="__uncategorized__">未设置主分类</option>
+            <option value="">全部</option>
+            <option value="__uncategorized__">默认</option>
             {categories.map((category) => (
               <option key={category.id} value={category.id}>
                 {category.name}

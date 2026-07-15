@@ -2,6 +2,24 @@ export type EntryKind = 'image' | 'video'
 
 export type ThemeMode = 'dark' | 'light' | 'system'
 
+export type PromptTranslationField = 'positivePrompt' | 'negativePrompt' | 'startFramePrompt' | 'endFramePrompt'
+
+export interface ModelCatalog {
+  all: string[]
+  text: string[]
+  vision: string[]
+}
+
+export interface PromptTranslationResult {
+  text: string
+  cached: boolean
+}
+
+export interface ImagePromptResult {
+  text: string
+  cached: boolean
+}
+
 export interface ImageParameters {
   aspectRatio: string
   width: number | null
@@ -164,6 +182,12 @@ export interface Settings {
   defaultKind: EntryKind
   lastPlatformId: string | null
   confirmBeforeDelete: boolean
+  translationApiBaseUrl: string
+  translationApiKey: string
+  translationModel: string
+  imageRecognitionModel: string
+  translationTargetLanguage: string
+  translationModeVersion: number
 }
 
 export interface BackupManifest {
@@ -209,6 +233,13 @@ export interface PromptAssistantApi {
     setCover(entryId: string, mediaId: string | null): Promise<MediaAsset[]>
     updateMetadata(mediaId: string, input: { width?: number; height?: number; duration?: number }): Promise<MediaAsset>
     saveThumbnail(mediaId: string, bytes: Uint8Array): Promise<MediaAsset>
+    copy(mediaId: string): Promise<void>
+    startDrag(mediaId: string): void
+  }
+  translation: {
+    translate(entryId: string, text: string, field: PromptTranslationField): Promise<PromptTranslationResult>
+    recognizeImage(entryId: string, mediaId: string): Promise<ImagePromptResult>
+    listModels(input: { apiBaseUrl: string; apiKey: string }): Promise<ModelCatalog>
   }
   categories: {
     list(): Promise<Category[]>
@@ -275,5 +306,11 @@ export const DEFAULT_SETTINGS: Settings = {
   galleryDensity: 'comfortable',
   defaultKind: 'image',
   lastPlatformId: null,
-  confirmBeforeDelete: true
+  confirmBeforeDelete: true,
+  translationApiBaseUrl: 'https://api.openai.com/v1',
+  translationApiKey: '',
+  translationModel: 'gpt-4.1-mini',
+  imageRecognitionModel: 'gpt-4.1-mini',
+  translationTargetLanguage: 'auto-zh-en',
+  translationModeVersion: 0
 }

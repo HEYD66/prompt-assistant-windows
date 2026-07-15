@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type {
   Category,
   Entry,
@@ -151,7 +151,7 @@ export class LibraryDatabase {
 
   private migrate(database: DatabaseSync): void {
     const version = Number((database.prepare('PRAGMA user_version').get() as Row | undefined)?.user_version ?? 0)
-    if (version > 1) throw new Error('资料库由更高版本的提示词小助手创建，请升级应用')
+    if (version > 2) throw new Error('资料库由更高版本的提示词小助手创建，请升级应用')
     if (version === 0) {
       database.exec(`
         BEGIN IMMEDIATE;
@@ -225,16 +225,61 @@ export class LibraryDatabase {
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
         );
+        CREATE TABLE prompt_translation_cache (
+          entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+          field TEXT NOT NULL,
+          source_hash TEXT NOT NULL,
+          source_text TEXT NOT NULL,
+          translation_mode TEXT NOT NULL,
+          translated_text TEXT NOT NULL,
+          model TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY(entry_id, field, source_hash, translation_mode)
+        );
+        CREATE TABLE image_prompt_cache (
+          media_id TEXT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
+          model TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY(media_id, model)
+        );
         CREATE INDEX entries_updated_idx ON entries(updated_at DESC);
         CREATE INDEX entries_category_idx ON entries(category_id);
         CREATE INDEX entries_kind_idx ON entries(kind);
         CREATE INDEX entries_favorite_idx ON entries(favorite);
         CREATE INDEX entry_media_position_idx ON entry_media(entry_id, position);
         CREATE INDEX entry_tags_tag_idx ON entry_tags(tag_id, entry_id);
-        PRAGMA user_version = 1;
+        CREATE INDEX prompt_translation_entry_idx ON prompt_translation_cache(entry_id, field);
+        PRAGMA user_version = 2;
         COMMIT;
       `)
       this.seedPlatforms(database)
+    }
+    if (version === 1) {
+      database.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE prompt_translation_cache (
+          entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+          field TEXT NOT NULL,
+          source_hash TEXT NOT NULL,
+          source_text TEXT NOT NULL,
+          translation_mode TEXT NOT NULL,
+          translated_text TEXT NOT NULL,
+          model TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY(entry_id, field, source_hash, translation_mode)
+        );
+        CREATE TABLE image_prompt_cache (
+          media_id TEXT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
+          model TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY(media_id, model)
+        );
+        CREATE INDEX prompt_translation_entry_idx ON prompt_translation_cache(entry_id, field);
+        PRAGMA user_version = 2;
+        COMMIT;
+      `)
     }
   }
 
@@ -563,6 +608,49 @@ export class LibraryDatabase {
       for (const [key, value] of Object.entries(input)) update.run(key, JSON.stringify(value))
     })
     return this.getSettings()
+  }
+
+  getCachedTranslation(entryId: string, field: string, sourceText: string, translationMode: string): string | null {
+    const sourceHash = createHash('sha256').update(sourceText).digest('hex')
+    const row = this.database.prepare(`
+      SELECT source_text, translated_text FROM prompt_translation_cache
+      WHERE entry_id = ? AND field = ? AND source_hash = ? AND translation_mode = ?
+    `).get(entryId, field, sourceHash, translationMode) as Row | undefined
+    return row && String(row.source_text) === sourceText ? String(row.translated_text) : null
+  }
+
+  cacheTranslation(
+    entryId: string,
+    field: string,
+    sourceText: string,
+    translationMode: string,
+    translatedText: string,
+    model: string
+  ): void {
+    const sourceHash = createHash('sha256').update(sourceText).digest('hex')
+    this.database.prepare(`
+      INSERT INTO prompt_translation_cache (
+        entry_id, field, source_hash, source_text, translation_mode, translated_text, model, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(entry_id, field, source_hash, translation_mode) DO UPDATE SET
+        source_text = excluded.source_text,
+        translated_text = excluded.translated_text,
+        model = excluded.model,
+        created_at = excluded.created_at
+    `).run(entryId, field, sourceHash, sourceText, translationMode, translatedText, model, now())
+  }
+
+  getCachedImagePrompt(mediaId: string, model: string): string | null {
+    const row = this.database.prepare('SELECT prompt FROM image_prompt_cache WHERE media_id = ? AND model = ?')
+      .get(mediaId, model) as Row | undefined
+    return row ? String(row.prompt) : null
+  }
+
+  cacheImagePrompt(mediaId: string, model: string, prompt: string): void {
+    this.database.prepare(`
+      INSERT INTO image_prompt_cache (media_id, model, prompt, created_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(media_id, model) DO UPDATE SET prompt = excluded.prompt, created_at = excluded.created_at
+    `).run(mediaId, model, prompt, now())
   }
 
   findMediaByHash(sha256: string): MediaAsset | null {

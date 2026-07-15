@@ -1,9 +1,12 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, net, shell, type IpcMainInvokeEvent } from 'electron'
+import { readFile } from 'node:fs/promises'
 import { z } from 'zod'
 import { IPC } from '../shared/ipc'
 import type { LibraryDatabase } from './database'
 import type { BackupService } from './backup-service'
 import { MEDIA_DIALOG_FILTERS, type MediaService } from './media-service'
+import { copyMediaToClipboard, startMediaDrag } from './media-transfer'
+import { listTranslationModels, recognizeImagePrompt, translatePrompt } from './translation-service'
 import type { DataPaths } from './paths'
 
 const idSchema = z.string().uuid()
@@ -136,6 +139,75 @@ export function registerIpcHandlers(
     mediaId: idSchema,
     bytes: z.custom<Uint8Array>((value) => value instanceof Uint8Array, '缩略图数据无效')
   }).strict(), ({ mediaId, bytes }) => media.saveThumbnail(mediaId, bytes))
+  register(IPC.mediaCopy, z.object({ mediaId: idSchema }).strict(), async ({ mediaId }) => {
+    const asset = database.getMedia(mediaId)
+    const resolved = media.resolveAssetPath(mediaId, false)
+    if (!asset || !resolved) throw new Error('媒体文件不存在')
+    await copyMediaToClipboard(resolved.path, asset.kind)
+  })
+
+  register(IPC.translationTranslate, z.object({
+    entryId: idSchema,
+    text: z.string().trim().min(1).max(200_000),
+    field: z.enum(['positivePrompt', 'negativePrompt', 'startFramePrompt', 'endFramePrompt'])
+  }).strict(), async ({ entryId, text, field }) => {
+    if (!database.getEntry(entryId)) throw new Error('提示词条目不存在')
+    const settings = database.getSettings()
+    const mode = settings.translationTargetLanguage.trim() || 'auto-zh-en'
+    const cached = database.getCachedTranslation(entryId, field, text, mode)
+    if (cached !== null) return { text: cached, cached: true }
+    const translated = await translatePrompt(settings, text, field, (input, init) => net.fetch(input, init))
+    database.cacheTranslation(entryId, field, text, mode, translated, settings.translationModel.trim())
+    if (mode === 'auto-zh-en') {
+      database.cacheTranslation(entryId, field, translated, mode, text.trim(), settings.translationModel.trim())
+    }
+    return { text: translated, cached: false }
+  })
+  register(IPC.translationRecognizeImage, z.object({
+    entryId: idSchema,
+    mediaId: idSchema
+  }).strict(), async ({ entryId, mediaId }) => {
+    const entry = database.getEntry(entryId)
+    const asset = database.getMedia(mediaId)
+    if (!entry || !entry.media.some((item) => item.id === mediaId)) throw new Error('图片未关联到当前素材')
+    if (!asset || asset.kind !== 'image') throw new Error('当前媒体不是图片')
+    const settings = database.getSettings()
+    const model = settings.imageRecognitionModel.trim()
+    if (!model) throw new Error('请先配置识图模型')
+    const cached = database.getCachedImagePrompt(mediaId, model)
+    if (cached !== null) return { text: cached, cached: true }
+    const original = media.resolveAssetPath(mediaId, false)
+    if (!original) throw new Error('图片文件不存在')
+    let source = original
+    let bytes = await readFile(source.path)
+    if (bytes.byteLength > 24 * 1024 * 1024) {
+      const thumbnail = media.resolveAssetPath(mediaId, true)
+      if (!thumbnail) throw new Error('图片过大，请先生成缩略图或压缩图片')
+      source = thumbnail
+      bytes = await readFile(source.path)
+    }
+    const prompt = await recognizeImagePrompt(settings, bytes, source.mimeType, (input, init) => net.fetch(input, init))
+    database.cacheImagePrompt(mediaId, model, prompt)
+    return { text: prompt, cached: false }
+  })
+  register(IPC.translationListModels, z.object({
+    apiBaseUrl: z.string().trim().url().max(4096).refine((value) => ['http:', 'https:'].includes(new URL(value).protocol)),
+    apiKey: z.string().max(4096)
+  }).strict(), (input) => listTranslationModels(input, (url, init) => net.fetch(url, init)))
+
+  ipcMain.removeAllListeners(IPC.mediaStartDrag)
+  ipcMain.on(IPC.mediaStartDrag, (event, rawInput) => {
+    try {
+      const input = z.object({ mediaId: idSchema }).strict().safeParse(rawInput)
+      if (!input.success) return
+      const resolved = media.resolveAssetPath(input.data.mediaId, false)
+      if (!resolved) return
+      const thumbnail = media.resolveAssetPath(input.data.mediaId, true)
+      startMediaDrag(event.sender, resolved.path, thumbnail?.path)
+    } catch {
+      // A failed native drag should leave the renderer running normally.
+    }
+  })
 
   register(IPC.categoriesList, emptySchema, () => database.listCategories())
   register(IPC.categoriesCreate, z.object({ name: z.string().trim().min(1).max(100), color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional() }).strict(),
@@ -170,7 +242,21 @@ export function registerIpcHandlers(
     galleryDensity: z.enum(['compact', 'comfortable', 'large']).optional(),
     defaultKind: kindSchema.optional(),
     lastPlatformId: platformIdSchema.nullable().optional(),
-    confirmBeforeDelete: z.boolean().optional()
+    confirmBeforeDelete: z.boolean().optional(),
+    translationApiBaseUrl: z.string().trim().max(4096).refine((value) => {
+      if (!value) return true
+      try {
+        const protocol = new URL(value).protocol
+        return protocol === 'http:' || protocol === 'https:'
+      } catch {
+        return false
+      }
+    }, '翻译接口地址必须是 http 或 https 地址').optional(),
+    translationApiKey: z.string().max(4096).optional(),
+    translationModel: z.string().trim().max(200).optional(),
+    imageRecognitionModel: z.string().trim().max(200).optional(),
+    translationTargetLanguage: z.string().trim().max(80).optional(),
+    translationModeVersion: z.number().int().min(0).max(100).optional()
   }).strict(), (input) => database.updateSettings(input))
 
   register(IPC.backupsCreate, emptySchema, () => backups.chooseAndCreateBackup())

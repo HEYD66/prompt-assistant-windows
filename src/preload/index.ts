@@ -32,7 +32,14 @@ const api: PromptAssistantApi = {
     remove: (entryId, mediaId) => invoke(IPC.mediaRemove, { entryId, mediaId }),
     setCover: (entryId, mediaId) => invoke(IPC.mediaSetCover, { entryId, mediaId }),
     updateMetadata: (mediaId, input) => invoke(IPC.mediaUpdateMetadata, { mediaId, input }),
-    saveThumbnail: (mediaId, bytes) => invoke(IPC.mediaSaveThumbnail, { mediaId, bytes })
+    saveThumbnail: (mediaId, bytes) => invoke(IPC.mediaSaveThumbnail, { mediaId, bytes }),
+    copy: (mediaId) => invoke(IPC.mediaCopy, { mediaId }),
+    startDrag: (mediaId) => ipcRenderer.send(IPC.mediaStartDrag, { mediaId })
+  },
+  translation: {
+    translate: (entryId, text, field) => invoke(IPC.translationTranslate, { entryId, text, field }),
+    recognizeImage: (entryId, mediaId) => invoke(IPC.translationRecognizeImage, { entryId, mediaId }),
+    listModels: (input) => invoke(IPC.translationListModels, input)
   },
   categories: {
     list: () => invoke(IPC.categoriesList),

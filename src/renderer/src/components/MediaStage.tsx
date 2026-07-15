@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Copy,
   Expand,
   FileQuestion,
   Image as ImageIcon,
   ImagePlus,
+  LoaderCircle,
   MoreHorizontal,
   Play,
   RefreshCw,
+  ScanSearch,
   Star,
   Trash2,
   Video,
@@ -28,6 +31,10 @@ interface MediaStageProps {
   onReorder: (mediaIds: string[]) => void
   onMetadata: (mediaId: string, input: { width?: number; height?: number; duration?: number }) => void
   onThumbnail: (mediaId: string, bytes: Uint8Array) => void
+  onCopyMedia: (mediaId: string) => void
+  onDragMedia: (mediaId: string) => void
+  recognizingMediaId?: string | null
+  onRecognizeImage: (mediaId: string) => void
   onRetry?: () => void
 }
 
@@ -50,9 +57,15 @@ export function MediaStage({
   onReorder,
   onMetadata,
   onThumbnail,
+  onCopyMedia,
+  onDragMedia,
+  recognizingMediaId = null,
+  onRecognizeImage,
   onRetry
 }: MediaStageProps): React.JSX.Element {
   const stageRef = useRef<HTMLDivElement>(null)
+  const imageScrollRef = useRef<HTMLDivElement>(null)
+  const zoomRef = useRef(1)
   const [zoom, setZoom] = useState(1)
   const [isDraggingOver, setIsDraggingOver] = useState(false)
   const [imageFailed, setImageFailed] = useState(false)
@@ -65,9 +78,38 @@ export function MediaStage({
   )
 
   useEffect(() => {
+    zoomRef.current = 1
     setZoom(1)
     setImageFailed(false)
+    imageScrollRef.current?.scrollTo({ left: 0, top: 0 })
   }, [activeMedia?.id])
+
+  const changeZoom = (nextValue: number, clientX?: number, clientY?: number): void => {
+    const container = imageScrollRef.current
+    const previous = zoomRef.current
+    const next = Math.min(3, Math.max(0.5, Number(nextValue.toFixed(2))))
+    if (next === previous) return
+
+    let targetLeft = 0
+    let targetTop = 0
+    if (container) {
+      const bounds = container.getBoundingClientRect()
+      const pointerX = clientX === undefined ? bounds.width / 2 : clientX - bounds.left
+      const pointerY = clientY === undefined ? bounds.height / 2 : clientY - bounds.top
+      const layoutRatio = Math.max(1, next) / Math.max(1, previous)
+      targetLeft = (container.scrollLeft + pointerX) * layoutRatio - pointerX
+      targetTop = (container.scrollTop + pointerY) * layoutRatio - pointerY
+    }
+
+    zoomRef.current = next
+    setZoom(next)
+    if (container) {
+      window.requestAnimationFrame(() => {
+        container.scrollLeft = Math.max(0, targetLeft)
+        container.scrollTop = Math.max(0, targetTop)
+      })
+    }
+  }
 
   const openFullscreen = async (): Promise<void> => {
     if (!stageRef.current) return
@@ -137,15 +179,37 @@ export function MediaStage({
         <div className="panel-heading__actions">
           {activeMedia?.kind === 'image' && (
             <>
-              <IconButton label="缩小" disabled={zoom <= 0.5} onClick={() => setZoom((value) => Math.max(0.5, value - 0.25))}>
+              <button
+                type="button"
+                className="button button--quiet button--compact recognize-image-button"
+                aria-label="从当前图片反推提示词"
+                title="从当前图片反推提示词"
+                disabled={recognizingMediaId !== null}
+                onClick={() => onRecognizeImage(activeMedia.id)}
+              >
+                {recognizingMediaId === activeMedia.id ? <LoaderCircle size={15} className="spin" /> : <ScanSearch size={15} />}
+                {recognizingMediaId === activeMedia.id ? '识别中' : '反推提示词'}
+              </button>
+              <IconButton label="缩小" disabled={zoom <= 0.5} onClick={() => changeZoom(zoomRef.current - 0.25)}>
                 <ZoomOut size={16} />
               </IconButton>
               <span className="zoom-value">{Math.round(zoom * 100)}%</span>
-              <IconButton label="放大" disabled={zoom >= 3} onClick={() => setZoom((value) => Math.min(3, value + 0.25))}>
+              <IconButton label="放大" disabled={zoom >= 3} onClick={() => changeZoom(zoomRef.current + 0.25)}>
                 <ZoomIn size={16} />
               </IconButton>
             </>
           )}
+          <IconButton label="复制当前媒体" disabled={!activeMedia} onClick={() => activeMedia && onCopyMedia(activeMedia.id)}>
+            <Copy size={16} />
+          </IconButton>
+          <IconButton
+            label="删除当前媒体"
+            variant="danger"
+            disabled={!activeMedia || busy}
+            onClick={() => activeMedia && onRemove(activeMedia.id)}
+          >
+            <Trash2 size={16} />
+          </IconButton>
           <IconButton label="全屏预览" disabled={!activeMedia} onClick={() => void openFullscreen()}>
             <Expand size={16} />
           </IconButton>
@@ -192,8 +256,14 @@ export function MediaStage({
             className="stage-video"
             src={activeMedia.mediaUrl}
             controls
+            draggable
             loop
             preload="metadata"
+            title="拖动可将原始视频放到其他位置"
+            onDragStart={(event) => {
+              event.preventDefault()
+              onDragMedia(activeMedia.id)
+            }}
             onError={() => setImageFailed(true)}
             onLoadedMetadata={(event) => {
               const video = event.currentTarget
@@ -216,23 +286,49 @@ export function MediaStage({
             }}
           />
         ) : (
-          <div className="stage-image-scroll">
-            <img
-              key={activeMedia.id}
-              className="stage-image"
-              src={activeMedia.mediaUrl}
-              alt={activeMedia.originalName}
-              draggable={false}
-              style={{ transform: `scale(${zoom})` }}
-              onError={() => setImageFailed(true)}
-              onLoad={(event) => {
-                const image = event.currentTarget
-                if (!activeMedia.width || !activeMedia.height) {
-                  onMetadata(activeMedia.id, { width: image.naturalWidth, height: image.naturalHeight })
-                }
-                void captureThumbnail(activeMedia, image)
+          <div
+            className="stage-image-scroll"
+            ref={imageScrollRef}
+            onWheel={(event) => {
+              if (!event.ctrlKey) return
+              event.preventDefault()
+              const direction = event.deltaY < 0 ? 1 : -1
+              changeZoom(zoomRef.current + direction * 0.25, event.clientX, event.clientY)
+            }}
+          >
+            <div
+              className="stage-image-canvas"
+              style={{
+                width: `${Math.max(1, zoom) * 100}%`,
+                height: `${Math.max(1, zoom) * 100}%`
               }}
-            />
+            >
+              <img
+                key={activeMedia.id}
+                className="stage-image"
+                src={activeMedia.mediaUrl}
+                alt={activeMedia.originalName}
+                draggable
+                title="双击全屏查看；拖动可将原始图片放到其他位置"
+                style={{
+                  width: `${Math.min(1, zoom) * 100}%`,
+                  height: `${Math.min(1, zoom) * 100}%`
+                }}
+                onDoubleClick={() => void openFullscreen()}
+                onDragStart={(event) => {
+                  event.preventDefault()
+                  onDragMedia(activeMedia.id)
+                }}
+                onError={() => setImageFailed(true)}
+                onLoad={(event) => {
+                  const image = event.currentTarget
+                  if (!activeMedia.width || !activeMedia.height) {
+                    onMetadata(activeMedia.id, { width: image.naturalWidth, height: image.naturalHeight })
+                  }
+                  void captureThumbnail(activeMedia, image)
+                }}
+              />
+            </div>
           </div>
         )}
 
@@ -291,7 +387,7 @@ export function MediaStage({
                 </IconButton>
                 <div className="media-menu">
                   <button type="button" onClick={() => onSetCover(media.id)}><Star size={14} />设为封面</button>
-                  <button type="button" className="danger-action" onClick={() => onRemove(media.id)}><Trash2 size={14} />移除</button>
+                  <button type="button" className="danger-action" onClick={() => onRemove(media.id)}><Trash2 size={14} />删除此媒体</button>
                 </div>
               </div>
             </div>

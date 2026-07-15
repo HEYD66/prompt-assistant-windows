@@ -7,8 +7,12 @@ import type {
   ImportMediaResult,
   LibraryQuery,
   MediaAsset,
+  ModelCatalog,
   PageResult,
   Platform,
+  ImagePromptResult,
+  PromptTranslationField,
+  PromptTranslationResult,
   Settings,
   Tag
 } from '../../shared/models'
@@ -159,6 +163,26 @@ export const gateway = {
 
   saveThumbnail(mediaId: string, bytes: Uint8Array): Promise<MediaAsset> {
     return window.promptAssistant.media.saveThumbnail(mediaId, bytes)
+  },
+
+  copyMedia(mediaId: string): Promise<void> {
+    return window.promptAssistant.media.copy(mediaId)
+  },
+
+  startMediaDrag(mediaId: string): void {
+    window.promptAssistant.media.startDrag(mediaId)
+  },
+
+  translatePrompt(entryId: string, text: string, field: PromptTranslationField): Promise<PromptTranslationResult> {
+    return window.promptAssistant.translation.translate(entryId, text, field)
+  },
+
+  recognizeImage(entryId: string, mediaId: string): Promise<ImagePromptResult> {
+    return window.promptAssistant.translation.recognizeImage(entryId, mediaId)
+  },
+
+  listTranslationModels(input: { apiBaseUrl: string; apiKey: string }): Promise<ModelCatalog> {
+    return window.promptAssistant.translation.listModels(input)
   },
 
   saveSettings(settings: Settings): Promise<Settings> {
