@@ -479,3 +479,29 @@ test('keeps gallery and detail layouts inside supported window sizes', async () 
     await page.screenshot({ path: resolve(screenshots, `detail-${size.width}x${size.height}.png`) })
   }
 })
+
+test('virtualizes a large gallery while loading additional pages', async () => {
+  await page.evaluate(async () => {
+    for (let start = 0; start < 600; start += 50) {
+      await Promise.all(Array.from({ length: 50 }, (_, offset) => window.promptAssistant.entries.create({
+        title: `virtual-gallery-${start + offset}`,
+        kind: 'image',
+        positivePrompt: `performance prompt ${start + offset}`
+      })))
+    }
+  })
+  await application.evaluate(({ BrowserWindow }) => {
+    BrowserWindow.getAllWindows()[0]?.setSize(1280, 800)
+  })
+  await page.reload()
+  await expect(page.getByRole('main', { name: '媒体总览' })).toBeVisible()
+
+  const gallery = page.locator('.gallery-view')
+  const virtualGrid = page.locator('.gallery-grid--virtual')
+  const initialHeight = await virtualGrid.evaluate((element) => element.getBoundingClientRect().height)
+  expect(await page.locator('.gallery-card').count()).toBeLessThan(80)
+
+  await gallery.evaluate((element) => element.scrollTo({ top: element.scrollHeight }))
+  await expect.poll(() => virtualGrid.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThan(initialHeight)
+  expect(await page.locator('.gallery-card').count()).toBeLessThan(80)
+})

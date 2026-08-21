@@ -19,7 +19,7 @@ test('packaged application starts from a Chinese path and creates portable data'
     await page.waitForLoadState('domcontentloaded')
     await expect(page.locator('.app-shell')).toBeVisible()
     await expect(page.getByText('提示词小助手', { exact: true })).toBeVisible()
-    await expect(page.getByText('还没有可展示的内容')).toBeVisible()
+    await expect(page.getByText('图片库还没有内容')).toBeVisible()
     await expect.poll(() => page.evaluate(() => window.promptAssistant.system.getAppVersion())).toBe('1.2.0')
     const optionColors = await page.locator('select').evaluateAll((selects) => selects.map((select) => {
       const style = getComputedStyle((select as HTMLSelectElement).options[0])

@@ -123,6 +123,25 @@ describe('LibraryDatabase', () => {
     expect(result.items[0]?.title).toBe('目标霓虹条目')
     expect(elapsed).toBeLessThan(200)
   })
+
+  it('keeps the full-text index synchronized after updates and deletes', () => {
+    const entry = database.createEntry({
+      title: 'original searchable phrase',
+      positivePrompt: 'initial cinematic prompt'
+    })
+    expect(database.listEntries({ search: 'searchable phrase' }).total).toBe(1)
+
+    const updated = database.updateEntry(entry.id, {
+      title: 'replacement indexed phrase',
+      positivePrompt: 'updated cinematic prompt',
+      expectedVersion: entry.version
+    })
+    expect(database.listEntries({ search: 'searchable phrase' }).total).toBe(0)
+    expect(database.listEntries({ search: 'replacement indexed' }).items[0]?.id).toBe(updated.id)
+
+    database.removeEntry(entry.id)
+    expect(database.listEntries({ search: 'replacement indexed' }).total).toBe(0)
+  })
 })
 
 describe('MediaService', () => {

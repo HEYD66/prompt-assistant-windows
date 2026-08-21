@@ -151,7 +151,7 @@ export class LibraryDatabase {
 
   private migrate(database: DatabaseSync): void {
     const version = Number((database.prepare('PRAGMA user_version').get() as Row | undefined)?.user_version ?? 0)
-    if (version > 2) throw new Error('资料库由更高版本的提示词小助手创建，请升级应用')
+    if (version > 3) throw new Error('资料库由更高版本的提示词小助手创建，请升级应用')
     if (version === 0) {
       database.exec(`
         BEGIN IMMEDIATE;
@@ -250,7 +250,28 @@ export class LibraryDatabase {
         CREATE INDEX entry_media_position_idx ON entry_media(entry_id, position);
         CREATE INDEX entry_tags_tag_idx ON entry_tags(tag_id, entry_id);
         CREATE INDEX prompt_translation_entry_idx ON prompt_translation_cache(entry_id, field);
-        PRAGMA user_version = 2;
+        CREATE VIRTUAL TABLE entries_fts USING fts5(
+          entry_id UNINDEXED,
+          title,
+          positive_prompt,
+          negative_prompt,
+          notes,
+          model,
+          tokenize='trigram'
+        );
+        CREATE TRIGGER entries_fts_insert AFTER INSERT ON entries BEGIN
+          INSERT INTO entries_fts (entry_id, title, positive_prompt, negative_prompt, notes, model)
+          VALUES (new.id, new.title, new.positive_prompt, new.negative_prompt, new.notes, new.model);
+        END;
+        CREATE TRIGGER entries_fts_delete AFTER DELETE ON entries BEGIN
+          DELETE FROM entries_fts WHERE entry_id = old.id;
+        END;
+        CREATE TRIGGER entries_fts_update AFTER UPDATE OF title, positive_prompt, negative_prompt, notes, model ON entries BEGIN
+          DELETE FROM entries_fts WHERE entry_id = old.id;
+          INSERT INTO entries_fts (entry_id, title, positive_prompt, negative_prompt, notes, model)
+          VALUES (new.id, new.title, new.positive_prompt, new.negative_prompt, new.notes, new.model);
+        END;
+        PRAGMA user_version = 3;
         COMMIT;
       `)
       this.seedPlatforms(database)
@@ -278,6 +299,36 @@ export class LibraryDatabase {
         );
         CREATE INDEX prompt_translation_entry_idx ON prompt_translation_cache(entry_id, field);
         PRAGMA user_version = 2;
+        COMMIT;
+      `)
+    }
+    if (version === 1 || version === 2) {
+      database.exec(`
+        BEGIN IMMEDIATE;
+        CREATE VIRTUAL TABLE entries_fts USING fts5(
+          entry_id UNINDEXED,
+          title,
+          positive_prompt,
+          negative_prompt,
+          notes,
+          model,
+          tokenize='trigram'
+        );
+        INSERT INTO entries_fts (entry_id, title, positive_prompt, negative_prompt, notes, model)
+        SELECT id, title, positive_prompt, negative_prompt, notes, model FROM entries;
+        CREATE TRIGGER entries_fts_insert AFTER INSERT ON entries BEGIN
+          INSERT INTO entries_fts (entry_id, title, positive_prompt, negative_prompt, notes, model)
+          VALUES (new.id, new.title, new.positive_prompt, new.negative_prompt, new.notes, new.model);
+        END;
+        CREATE TRIGGER entries_fts_delete AFTER DELETE ON entries BEGIN
+          DELETE FROM entries_fts WHERE entry_id = old.id;
+        END;
+        CREATE TRIGGER entries_fts_update AFTER UPDATE OF title, positive_prompt, negative_prompt, notes, model ON entries BEGIN
+          DELETE FROM entries_fts WHERE entry_id = old.id;
+          INSERT INTO entries_fts (entry_id, title, positive_prompt, negative_prompt, notes, model)
+          VALUES (new.id, new.title, new.positive_prompt, new.negative_prompt, new.notes, new.model);
+        END;
+        PRAGMA user_version = 3;
         COMMIT;
       `)
     }
@@ -318,16 +369,25 @@ export class LibraryDatabase {
     const values: Array<string | number> = []
 
     if (query.search?.trim()) {
-      const search = `%${query.search.trim().toLocaleLowerCase().replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}%`
-      conditions.push(`(
-        lower(e.title) LIKE ? ESCAPE '\\' OR lower(e.positive_prompt) LIKE ? ESCAPE '\\' OR
-        lower(e.negative_prompt) LIKE ? ESCAPE '\\' OR lower(e.notes) LIKE ? ESCAPE '\\' OR
-        lower(e.model) LIKE ? ESCAPE '\\' OR
+      const term = query.search.trim().toLocaleLowerCase()
+      const search = `%${term.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}%`
+      const relationalSearch = `
         EXISTS (SELECT 1 FROM categories c WHERE c.id = e.category_id AND lower(c.name) LIKE ? ESCAPE '\\') OR
         EXISTS (SELECT 1 FROM platforms p WHERE p.id = e.platform_id AND lower(p.name) LIKE ? ESCAPE '\\') OR
         EXISTS (SELECT 1 FROM entry_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entry_id = e.id AND lower(t.name) LIKE ? ESCAPE '\\')
-      )`)
-      values.push(search, search, search, search, search, search, search, search)
+      `
+      if ([...term].length >= 3) {
+        const ftsTerm = `"${term.replaceAll('"', '""')}"`
+        conditions.push(`(e.id IN (SELECT entry_id FROM entries_fts WHERE entries_fts MATCH ?) OR ${relationalSearch})`)
+        values.push(ftsTerm, search, search, search)
+      } else {
+        conditions.push(`(
+          lower(e.title) LIKE ? ESCAPE '\\' OR lower(e.positive_prompt) LIKE ? ESCAPE '\\' OR
+          lower(e.negative_prompt) LIKE ? ESCAPE '\\' OR lower(e.notes) LIKE ? ESCAPE '\\' OR
+          lower(e.model) LIKE ? ESCAPE '\\' OR ${relationalSearch}
+        )`)
+        values.push(search, search, search, search, search, search, search, search)
+      }
     }
     if (query.uncategorized) conditions.push('e.category_id IS NULL')
     else if (query.categoryId) {
@@ -364,7 +424,7 @@ export class LibraryDatabase {
     `).all(...values, pageSize, (page - 1) * pageSize) as Row[]
 
     return {
-      items: rows.map((row) => this.toSummary(row)),
+      items: this.toSummaries(rows),
       total: Number(countRow.total),
       page,
       pageSize
@@ -815,6 +875,65 @@ export class LibraryDatabase {
       createdAt: entry.createdAt,
       updatedAt: entry.updatedAt
     }
+  }
+
+  private toSummaries(rows: Row[]): EntrySummary[] {
+    if (rows.length === 0) return []
+    const entryIds = rows.map((row) => String(row.id))
+    const placeholders = entryIds.map(() => '?').join(',')
+    const categoryIds = [...new Set(rows.flatMap((row) => row.category_id ? [String(row.category_id)] : []))]
+    const categoryRows = categoryIds.length
+      ? this.database.prepare(`SELECT * FROM categories WHERE id IN (${categoryIds.map(() => '?').join(',')})`).all(...categoryIds) as Row[]
+      : []
+    const categoryById = new Map(categoryRows.map((row) => [String(row.id), this.toCategory(row)]))
+
+    const tagRows = this.database.prepare(`
+      SELECT et.entry_id, t.* FROM entry_tags et
+      JOIN tags t ON t.id = et.tag_id
+      WHERE et.entry_id IN (${placeholders})
+      ORDER BY t.name COLLATE NOCASE
+    `).all(...entryIds) as Row[]
+    const tagsByEntry = new Map<string, Tag[]>()
+    for (const row of tagRows) {
+      const entryId = String(row.entry_id)
+      const tags = tagsByEntry.get(entryId) ?? []
+      tags.push(this.toTag(row))
+      tagsByEntry.set(entryId, tags)
+    }
+
+    const mediaRows = this.database.prepare(`
+      SELECT em.entry_id, m.*, em.position FROM entry_media em
+      JOIN media_assets m ON m.id = em.media_id
+      WHERE em.entry_id IN (${placeholders})
+      ORDER BY em.entry_id, em.position, em.added_at
+    `).all(...entryIds) as Row[]
+    const coverByEntry = new Map(rows.map((row) => [String(row.id), row.cover_media_id ? String(row.cover_media_id) : null]))
+    const mediaByEntry = new Map<string, MediaAsset[]>()
+    for (const row of mediaRows) {
+      const entryId = String(row.entry_id)
+      const media = mediaByEntry.get(entryId) ?? []
+      media.push(this.toMedia(row, Number(row.position), String(row.id) === coverByEntry.get(entryId)))
+      mediaByEntry.set(entryId, media)
+    }
+
+    return rows.map((row) => {
+      const id = String(row.id)
+      const media = mediaByEntry.get(id) ?? []
+      const coverId = coverByEntry.get(id)
+      return {
+        id,
+        title: String(row.title),
+        kind: String(row.kind) as EntryKind,
+        positivePrompt: String(row.positive_prompt),
+        category: row.category_id ? categoryById.get(String(row.category_id)) ?? null : null,
+        tags: tagsByEntry.get(id) ?? [],
+        favorite: asBoolean(row.favorite),
+        cover: media.find((item) => item.id === coverId) ?? media[0] ?? null,
+        mediaCount: media.length,
+        createdAt: String(row.created_at),
+        updatedAt: String(row.updated_at)
+      }
+    })
   }
 
   private toCategory = (row: Row): Category => ({

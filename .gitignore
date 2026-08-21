@@ -1,4 +1,5 @@
 node_modules/
+.pnpm-store/
 out/
 release/
 coverage/
@@ -7,4 +8,10 @@ coverage/
 *.log
 test-results/
 playwright-report/
-
+work/
+current-screen.png
+/*.txt
+提示词小助手数据/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

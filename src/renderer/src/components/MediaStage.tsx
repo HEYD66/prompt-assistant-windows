@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Copy,
   Expand,
@@ -66,6 +66,7 @@ export function MediaStage({
   const stageRef = useRef<HTMLDivElement>(null)
   const imageScrollRef = useRef<HTMLDivElement>(null)
   const zoomRef = useRef(1)
+  const pendingZoomScrollRef = useRef<{ left: number; top: number } | null>(null)
   const [zoom, setZoom] = useState(1)
   const [isDraggingOver, setIsDraggingOver] = useState(false)
   const [imageFailed, setImageFailed] = useState(false)
@@ -83,6 +84,15 @@ export function MediaStage({
     setImageFailed(false)
     imageScrollRef.current?.scrollTo({ left: 0, top: 0 })
   }, [activeMedia?.id])
+
+  useLayoutEffect(() => {
+    const container = imageScrollRef.current
+    const pending = pendingZoomScrollRef.current
+    if (!container || !pending) return
+    container.scrollLeft = Math.max(0, pending.left)
+    container.scrollTop = Math.max(0, pending.top)
+    pendingZoomScrollRef.current = null
+  }, [zoom])
 
   const changeZoom = (nextValue: number, clientX?: number, clientY?: number): void => {
     const container = imageScrollRef.current
@@ -102,13 +112,8 @@ export function MediaStage({
     }
 
     zoomRef.current = next
+    pendingZoomScrollRef.current = { left: targetLeft, top: targetTop }
     setZoom(next)
-    if (container) {
-      window.requestAnimationFrame(() => {
-        container.scrollLeft = Math.max(0, targetLeft)
-        container.scrollTop = Math.max(0, targetTop)
-      })
-    }
   }
 
   const openFullscreen = async (): Promise<void> => {

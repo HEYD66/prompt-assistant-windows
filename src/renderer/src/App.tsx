@@ -625,10 +625,19 @@ export default function App(): React.JSX.Element {
   const saveThumbnail = async (mediaId: string, bytes: Uint8Array): Promise<void> => {
     try {
       const updatedMedia = await gateway.saveThumbnail(mediaId, bytes)
+      setEntries((current) => current.map((summary) => {
+        if (summary.cover?.id !== mediaId) return summary
+        return {
+          ...summary,
+          cover: { ...updatedMedia, position: summary.cover.position, isCover: summary.cover.isCover }
+        }
+      }))
       if (!draftRef.current) return
       const updatedEntry = {
         ...draftRef.current,
-        media: draftRef.current.media.map((media) => media.id === mediaId ? updatedMedia : media)
+        media: draftRef.current.media.map((media) => media.id === mediaId
+          ? { ...updatedMedia, position: media.position, isCover: media.isCover }
+          : media)
       }
       draftRef.current = updatedEntry
       setDraftEntry(updatedEntry)
@@ -868,6 +877,7 @@ export default function App(): React.JSX.Element {
           onToggleFavorite={(entry) => void toggleFavorite(entry)}
           onCopyMedia={(mediaId) => void copyMedia(mediaId)}
           onDragMedia={dragMedia}
+          onThumbnail={saveThumbnail}
           onDuplicate={(id) => void duplicateEntry(id)}
           onRename={renameEntry}
           onDelete={requestDelete}

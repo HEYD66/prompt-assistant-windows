@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   Check,
   ChevronLeft,
@@ -17,10 +18,16 @@ import {
   Trash2,
   Video
 } from 'lucide-react'
-import type { Category, EntryKind, EntrySummary, GalleryState, Tag } from '../../../shared/models'
+import type { Category, EntryKind, EntrySummary, GalleryState, MediaAsset, Tag } from '../../../shared/models'
 import { IconButton } from './IconButton'
 
 type GalleryDensity = GalleryState['density']
+
+const GALLERY_LAYOUT: Record<GalleryDensity, { minimumWidth: number; gap: number; mediaRatio: number; bodyHeight: number }> = {
+  compact: { minimumWidth: 160, gap: 10, mediaRatio: 1, bodyHeight: 66 },
+  comfortable: { minimumWidth: 220, gap: 14, mediaRatio: 4 / 3, bodyHeight: 83 },
+  large: { minimumWidth: 300, gap: 18, mediaRatio: 16 / 10, bodyHeight: 83 }
+}
 
 interface GalleryViewProps {
   entries: EntrySummary[]
@@ -40,6 +47,7 @@ interface GalleryViewProps {
   onToggleFavorite: (entry: EntrySummary) => void
   onCopyMedia: (mediaId: string) => void
   onDragMedia: (mediaId: string) => void
+  onThumbnail: (mediaId: string, bytes: Uint8Array) => Promise<void>
   onDuplicate: (id: string) => void
   onRename: (id: string, title: string) => Promise<void>
   onDelete: (id: string) => void
@@ -54,6 +62,63 @@ interface GalleryViewProps {
 function formatDuration(seconds?: number | null): string {
   if (!seconds) return ''
   return `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60).toString().padStart(2, '0')}`
+}
+
+async function captureThumbnail(
+  media: MediaAsset,
+  source: HTMLImageElement | HTMLVideoElement,
+  onThumbnail: (mediaId: string, bytes: Uint8Array) => Promise<void>
+): Promise<void> {
+  const width = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth
+  const height = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight
+  if (!width || !height) return
+  const scale = Math.min(1, 640 / width, 420 / height)
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(width * scale))
+  canvas.height = Math.max(1, Math.round(height * scale))
+  const context = canvas.getContext('2d')
+  if (!context) return
+  context.drawImage(source, 0, 0, canvas.width, canvas.height)
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/webp', 0.82))
+  if (blob) await onThumbnail(media.id, new Uint8Array(await blob.arrayBuffer()))
+}
+
+function GalleryCover({
+  media,
+  onThumbnail
+}: {
+  media: MediaAsset
+  onThumbnail: (mediaId: string, bytes: Uint8Array) => Promise<void>
+}): React.JSX.Element {
+  const attempted = useRef(false)
+  const generate = (source: HTMLImageElement | HTMLVideoElement): void => {
+    if (media.thumbnailUrl || attempted.current) return
+    attempted.current = true
+    void captureThumbnail(media, source, onThumbnail).catch(() => {
+      attempted.current = false
+    })
+  }
+
+  if (media.thumbnailUrl) return <img src={media.thumbnailUrl} alt="" loading="lazy" decoding="async" />
+  if (media.kind === 'image') {
+    return <img src={media.mediaUrl} alt="" loading="lazy" decoding="async" onLoad={(event) => generate(event.currentTarget)} />
+  }
+  return (
+    <video
+      src={media.mediaUrl}
+      muted
+      playsInline
+      preload="metadata"
+      onLoadedMetadata={(event) => {
+        const video = event.currentTarget
+        if (video.duration > 0) video.currentTime = Math.min(0.15, video.duration / 2)
+      }}
+      onLoadedData={(event) => {
+        if (!event.currentTarget.duration) generate(event.currentTarget)
+      }}
+      onSeeked={(event) => generate(event.currentTarget)}
+    />
+  )
 }
 
 export function GalleryView({
@@ -74,6 +139,7 @@ export function GalleryView({
   onToggleFavorite,
   onCopyMedia,
   onDragMedia,
+  onThumbnail,
   onDuplicate,
   onRename,
   onDelete,
@@ -84,6 +150,7 @@ export function GalleryView({
   onClearFilters,
   onNew
 }: GalleryViewProps): React.JSX.Element {
+  const galleryRef = useRef<HTMLElement>(null)
   const gridRef = useRef<HTMLDivElement>(null)
   const tagbarRef = useRef<HTMLElement>(null)
   const [canScrollTagsLeft, setCanScrollTagsLeft] = useState(false)
@@ -94,7 +161,37 @@ export function GalleryView({
   const [lastSelectedIndex, setLastSelectedIndex] = useState<number | null>(null)
   const [bulkWorking, setBulkWorking] = useState(false)
   const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null)
+  const [galleryWidth, setGalleryWidth] = useState(1000)
   const renameCancelledRef = useRef(false)
+  const layout = GALLERY_LAYOUT[density]
+  const columnCount = Math.max(1, Math.floor((galleryWidth + layout.gap) / (layout.minimumWidth + layout.gap)))
+  const rowCount = Math.ceil(entries.length / columnCount)
+  const cardWidth = (galleryWidth - layout.gap * (columnCount - 1)) / columnCount
+  const estimatedRowHeight = cardWidth / layout.mediaRatio + layout.bodyHeight + layout.gap + 2
+  const rowVirtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement: () => galleryRef.current,
+    estimateSize: () => estimatedRowHeight,
+    overscan: 3
+  })
+
+  useEffect(() => {
+    const gallery = galleryRef.current
+    if (!gallery) return
+    const updateWidth = (): void => {
+      const style = window.getComputedStyle(gallery)
+      const horizontalPadding = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight)
+      setGalleryWidth(Math.max(1, gallery.clientWidth - horizontalPadding))
+    }
+    updateWidth()
+    const observer = new ResizeObserver(updateWidth)
+    observer.observe(gallery)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    rowVirtualizer.measure()
+  }, [columnCount, density, entries.length, rowVirtualizer])
 
   const updateTagScrollState = (): void => {
     const tagbar = tagbarRef.current
@@ -219,34 +316,22 @@ export function GalleryView({
   const moveFocus = (event: React.KeyboardEvent, currentIndex: number): void => {
     if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return
     event.preventDefault()
-    const cards = Array.from(gridRef.current?.querySelectorAll<HTMLElement>('[data-gallery-card]') ?? [])
-    const current = cards[currentIndex]
-    if (!current) return
-    const box = current.getBoundingClientRect()
-    const target = cards
-      .map((element, index) => ({ element, index, box: element.getBoundingClientRect() }))
-      .filter(({ index }) => index !== currentIndex)
-      .filter(({ box: candidate }) => {
-        if (event.key === 'ArrowLeft') return candidate.right <= box.left + 2
-        if (event.key === 'ArrowRight') return candidate.left >= box.right - 2
-        if (event.key === 'ArrowUp') return candidate.bottom <= box.top + 2
-        return candidate.top >= box.bottom - 2
-      })
-      .sort((a, b) => {
-        const acx = a.box.left + a.box.width / 2
-        const acy = a.box.top + a.box.height / 2
-        const bcx = b.box.left + b.box.width / 2
-        const bcy = b.box.top + b.box.height / 2
-        const cx = box.left + box.width / 2
-        const cy = box.top + box.height / 2
-        return Math.hypot(acx - cx, acy - cy) - Math.hypot(bcx - cx, bcy - cy)
-      })[0]
-    target?.element.focus()
+    const offset = event.key === 'ArrowLeft' ? -1
+      : event.key === 'ArrowRight' ? 1
+        : event.key === 'ArrowUp' ? -columnCount
+          : columnCount
+    const targetIndex = Math.min(entries.length - 1, Math.max(0, currentIndex + offset))
+    if (targetIndex === currentIndex) return
+    rowVirtualizer.scrollToIndex(Math.floor(targetIndex / columnCount), { align: 'auto' })
+    window.requestAnimationFrame(() => {
+      gridRef.current?.querySelector<HTMLElement>(`[data-entry-index="${targetIndex}"]`)?.focus()
+    })
   }
 
   return (
     <main
       className="gallery-view"
+      ref={galleryRef}
       aria-label="媒体总览"
       onScroll={(event) => {
         const element = event.currentTarget
@@ -374,8 +459,26 @@ export function GalleryView({
           </button>
         </div>
       ) : (
-        <div className={`gallery-grid gallery-grid--${density}`} ref={gridRef}>
-          {entries.map((entry, index) => {
+        <div
+          className={`gallery-grid gallery-grid--${density} gallery-grid--virtual`}
+          ref={gridRef}
+          style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
+        >
+          {rowVirtualizer.getVirtualItems().map((virtualRow) => (
+            <div
+              className="gallery-virtual-row"
+              data-index={virtualRow.index}
+              key={virtualRow.key}
+              ref={rowVirtualizer.measureElement}
+              style={{
+                gap: `${layout.gap}px`,
+                gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
+                paddingBottom: `${layout.gap}px`,
+                transform: `translateY(${virtualRow.start}px)`
+              }}
+            >
+          {entries.slice(virtualRow.index * columnCount, (virtualRow.index + 1) * columnCount).map((entry, rowOffset) => {
+            const index = virtualRow.index * columnCount + rowOffset
             const cover = entry.cover
             const category = entry.category
             const selected = selectedIds.has(entry.id)
@@ -385,6 +488,7 @@ export function GalleryView({
                 key={entry.id}
                 tabIndex={0}
                 data-gallery-card
+                data-entry-index={index}
                 aria-selected={selectionMode ? selected : undefined}
                 onClick={(event) => {
                   if (selectionMode || event.ctrlKey || event.metaKey) {
@@ -437,11 +541,7 @@ export function GalleryView({
                   }}
                 >
                   {cover ? (
-                    cover.thumbnailUrl || cover.kind === 'image' ? (
-                      <img src={cover.thumbnailUrl || cover.mediaUrl} alt="" loading="lazy" />
-                    ) : (
-                      <div className="gallery-placeholder"><Video size={28} /><span>等待生成视频封面</span></div>
-                    )
+                    <GalleryCover media={cover} onThumbnail={onThumbnail} />
                   ) : (
                     <div className="gallery-placeholder">
                       {entry.kind === 'image' ? <Image size={28} /> : <Video size={28} />}
@@ -528,6 +628,8 @@ export function GalleryView({
               </article>
             )
           })}
+            </div>
+          ))}
         </div>
       )}
 

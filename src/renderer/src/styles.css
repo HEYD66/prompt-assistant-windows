@@ -1887,6 +1887,21 @@ button.save-indicator:hover {
   gap: 14px;
 }
 
+.gallery-grid.gallery-grid--virtual {
+  position: relative;
+  display: block;
+  width: 100%;
+}
+
+.gallery-virtual-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: grid;
+  width: 100%;
+  align-items: start;
+}
+
 .gallery-grid--compact {
   grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
   gap: 10px;
